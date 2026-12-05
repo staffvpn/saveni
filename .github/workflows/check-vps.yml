@@ -1,0 +1,25 @@
+name: Check VPS SSH
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: VPS IPv4 address
+        required: true
+      fingerprint:
+        description: Expected ED25519 SHA256 host fingerprint
+        required: true
+permissions: {}
+jobs:
+  ssh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      VPS_HOST: ${{ inputs.host }}
+      VPS_FINGERPRINT: ${{ inputs.fingerprint }}
+    steps:
+      - name: Verify the SSH host key
+        run: |
+          python3 -c 'import ipaddress,os; ipaddress.IPv4Address(os.environ["VPS_HOST"])'
+          ssh-keyscan -T 8 -t ed25519 "$VPS_HOST" > "$RUNNER_TEMP/vps-host-key"
+          actual=$(ssh-keygen -lf "$RUNNER_TEMP/vps-host-key" -E sha256 | awk 'NR == 1 {print $2}')
+          test -n "$actual" && test "$actual" = "$VPS_FINGERPRINT"
