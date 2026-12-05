@@ -73,18 +73,36 @@ def find_link(text):
 
 async def run(*args, timeout=100, allow_failure=False):
     process = await asyncio.create_subprocess_exec(
-        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        *args, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL if allow_failure else asyncio.subprocess.PIPE,
     )
     try:
-        output, _ = await asyncio.wait_for(process.communicate(), timeout)
+        output, errors = await asyncio.wait_for(process.communicate(), timeout)
     except (TimeoutError, asyncio.CancelledError):
         if process.returncode is None:
             process.kill()
         await process.wait()
         raise
     if process.returncode and not allow_failure:
-        raise MediaError("Источник не отдал файл. Проверьте ссылку и доступность публикации.")
+        raise MediaError(source_error(errors.decode("utf-8", errors="replace")))
     return output
+
+
+def source_error(errors):
+    details = errors.casefold()
+    if "tunnel connection failed" in details and "403" in details:
+        return "Сервер бота не может подключиться к этой площадке: сетевой прокси возвращает 403."
+    if "drm protected" in details:
+        return "Площадка отдаёт эту запись только с DRM-защитой. Полный MP3 недоступен."
+    if "requested format is not available" in details:
+        return "Площадка не отдала полный аудиофайл для этой записи."
+    if "http error 403" in details:
+        return "Площадка отклонила запрос на скачивание файла (403)."
+    if "http error 451" in details:
+        return "Площадка не выдаёт запись с этого сервера (451)."
+    if "postprocessing" in details or "ffmpeg not found" in details:
+        return "Аудио получено, но конвертация в MP3 завершилась ошибкой."
+    return "Источник не отдал файл. Проверьте доступность публикации."
 
 
 def ytdlp():
@@ -193,20 +211,28 @@ async def ytdlp_metadata(url, *, single_video=False):
     return item if isinstance(item, dict) else {}
 
 
-async def download_ytdlp(url, directory, audio=False, height=None, playlist=False, timeout=240):
+async def download_ytdlp(url, directory, audio=False, height=None, playlist=False,
+                         timeout=240, explain_failure=False):
     options = [
         "--paths", str(directory), "-o", "%(playlist_index|0)s-%(id)s.%(ext)s",
         "--max-filesize", "49M", "--no-mtime",
     ]
     options += ["--yes-playlist", "--playlist-end", str(MAX_ITEMS)] if playlist else ["--no-playlist"]
     if audio:
-        options += ["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "2"]
+        options += ["-f", "bestaudio[format_id!*=preview]/best[format_id!*=preview]",
+                    "-x", "--audio-format", "mp3", "--audio-quality", "2"]
     else:
         ceiling = height or 1080
         options += ["-f", f"bv*[height<={ceiling}]+ba/b[height<={ceiling}]/b[height<=?{ceiling}]",
                     "--merge-output-format", "mp4"]
-    await run(*ytdlp(), *options, "--", url, timeout=timeout, allow_failure=True)
-    return ready_files(directory)
+    try:
+        await run(*ytdlp(), *options, "--", url, timeout=timeout, allow_failure=not explain_failure)
+    except MediaError:
+        files = [path for path in ready_files(directory) if not audio or path.suffix.lower() == ".mp3"]
+        if not files:
+            raise
+        return files
+    return [path for path in ready_files(directory) if not audio or path.suffix.lower() == ".mp3"]
 
 
 def ready_files(directory):
@@ -280,7 +306,8 @@ async def fetch(url, source, directory, action):
         return await vk_music(url, directory), ""
     height = int(action) if action.isdecimal() else None
     files = await download_ytdlp(url, directory, audio=action == "audio" or source in MUSIC,
-                                 height=height, playlist=source in MUSIC or source == "vk_wall")
+                                 height=height, playlist=source in MUSIC or source == "vk_wall",
+                                 explain_failure=action == "audio" and source in {"soundcloud", "youtube"})
     if source == "yandex" and not files:
         raise MediaError("Не удалось получить аудиофайл из Яндекс Музыки по этой ссылке.")
     return files, ""
