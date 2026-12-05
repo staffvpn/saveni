@@ -1,0 +1,22 @@
+[Unit]
+Description=Saveni Telegram media bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=saveni
+Group=saveni
+WorkingDirectory=/opt/saveni
+EnvironmentFile=/etc/saveni/bot.env
+Environment=DATA_DIR=/var/lib/saveni
+ExecStart=/opt/saveni/.venv/bin/python -u bot.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/saveni
+
+[Install]
+WantedBy=multi-user.target

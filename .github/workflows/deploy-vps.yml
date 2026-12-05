@@ -1,0 +1,129 @@
+name: Deploy Saveni to VPS
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        options: [prepare, deliver, activate]
+        required: true
+      host:
+        description: VPS IPv4 address for prepare
+      fingerprint:
+        description: Verified ED25519 SHA256 fingerprint for prepare
+      session:
+        description: Prepared workflow run ID
+      ciphertext:
+        description: CMS-encrypted transfer, base64 encoded
+permissions: {}
+jobs:
+  transfer:
+    if: inputs.phase != 'prepare'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Save encrypted transfer or activation marker
+        env:
+          PHASE: ${{ inputs.phase }}
+          SESSION: ${{ inputs.session }}
+          CIPHERTEXT: ${{ inputs.ciphertext }}
+        run: |
+          [[ "$SESSION" =~ ^[0-9]+$ ]]
+          if [[ "$PHASE" == deliver ]]; then
+            printf '%s' "$CIPHERTEXT" | base64 -d > "$RUNNER_TEMP/transfer"
+          else
+            printf '%s\n' activate > "$RUNNER_TEMP/transfer"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: saveni-${{ inputs.session }}-${{ inputs.phase }}
+          path: ${{ runner.temp }}/transfer
+          retention-days: 1
+
+  deploy:
+    if: inputs.phase == 'prepare'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    permissions:
+      actions: read
+    env:
+      VPS_HOST: ${{ inputs.host }}
+      VPS_FINGERPRINT: ${{ inputs.fingerprint }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Deploy via verified SSH
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          python3 -c 'import ipaddress,os; ipaddress.IPv4Address(os.environ["VPS_HOST"])'
+          ssh-keyscan -T 8 -t ed25519 "$VPS_HOST" > "$dir/known_hosts"
+          actual=$(ssh-keygen -lf "$dir/known_hosts" -E sha256 | awk 'NR == 1 {print $2}')
+          test -n "$actual" && test "$actual" = "$VPS_FINGERPRINT"
+          openssl req -x509 -newkey rsa:3072 -nodes -days 1 -subj /CN=saveni-deploy \
+            -keyout "$dir/transfer.key" -out "$dir/transfer.crt" 2>/dev/null
+          printf 'TRANSFER_CERT='
+          base64 -w0 "$dir/transfer.crt"
+          printf '\n'
+
+          await_artifact() {
+            local name=$1 artifact
+            for _ in {1..100}; do
+              artifact=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+                -f name="$name" --jq '.artifacts[] | select(.expired == false) | .id' | head -1)
+              if [[ -n "$artifact" ]]; then
+                gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$dir/transfer.zip"
+                unzip -p "$dir/transfer.zip" transfer > "$dir/transfer"
+                return
+              fi
+              sleep 5
+            done
+            return 1
+          }
+
+          await_artifact "saveni-$GITHUB_RUN_ID-deliver"
+          openssl cms -decrypt -inform DER -in "$dir/transfer" -recip "$dir/transfer.crt" \
+            -inkey "$dir/transfer.key" -out "$dir/payload.tar.gz"
+          tar -xzf "$dir/payload.tar.gz" -C "$dir"
+          ssh_cmd=(ssh -i "$dir/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts"
+            -o ConnectTimeout=10 "root@$VPS_HOST")
+          "${ssh_cmd[@]}" 'id -un && hostname'
+          tar -czf - -C "$dir" .env settings.sqlite3 | "${ssh_cmd[@]}" \
+            'umask 077; install -d -m 700 /var/lib/saveni-migration; tar -xzf - -C /var/lib/saveni-migration'
+          "${ssh_cmd[@]}" bash -s -- "$GITHUB_SHA" <<'REMOTE'
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq git python3-venv ffmpeg nodejs
+          if ! id saveni >/dev/null 2>&1; then
+            useradd --system --home-dir /var/lib/saveni --shell /usr/sbin/nologin saveni
+          fi
+          install -d -o saveni -g saveni -m 750 /var/lib/saveni
+          if [[ ! -d /opt/saveni/.git ]]; then
+            git clone https://github.com/staffvpn/saveni.git /opt/saveni
+          fi
+          git -C /opt/saveni fetch origin main
+          git -C /opt/saveni checkout --detach "$1"
+          python3 -m venv /opt/saveni/.venv
+          /opt/saveni/.venv/bin/pip install -q -r /opt/saveni/requirements.txt
+          install -d -m 750 /etc/saveni
+          install -m 600 /var/lib/saveni-migration/.env /etc/saveni/bot.env
+          if [[ ! -e /var/lib/saveni/settings.sqlite3 ]]; then
+            install -o saveni -g saveni -m 600 /var/lib/saveni-migration/settings.sqlite3 /var/lib/saveni/settings.sqlite3
+          fi
+          install -m 644 /opt/saveni/deploy/saveni.service /etc/systemd/system/saveni.service
+          systemctl daemon-reload
+          cd /opt/saveni
+          .venv/bin/python -c 'import bot,media'
+          REMOTE
+          echo VPS_PREPARED
+          await_artifact "saveni-$GITHUB_RUN_ID-activate"
+          grep -qx activate "$dir/transfer"
+          "${ssh_cmd[@]}" bash -s <<'REMOTE'
+          set -euo pipefail
+          systemctl enable --now saveni.service
+          sleep 6
+          systemctl is-active --quiet saveni
+          journalctl -u saveni --since '30 seconds ago' --no-pager -o cat | grep 'Run polling for bot @savenibot'
+          rm -f /var/lib/saveni-migration/.env /var/lib/saveni-migration/settings.sqlite3
+          REMOTE
