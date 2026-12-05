@@ -53,18 +53,24 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          dir=$(mktemp -d)
-          trap 'rm -rf -- "$dir"' EXIT
+          dir="$RUNNER_TEMP/saveni"
+          mkdir -m 700 "$dir"
           python3 -c 'import ipaddress,os; ipaddress.IPv4Address(os.environ["VPS_HOST"])'
           ssh-keyscan -T 8 -t ed25519 "$VPS_HOST" > "$dir/known_hosts"
           actual=$(ssh-keygen -lf "$dir/known_hosts" -E sha256 | awk 'NR == 1 {print $2}')
           test -n "$actual" && test "$actual" = "$VPS_FINGERPRINT"
           openssl req -x509 -newkey rsa:3072 -nodes -days 1 -subj /CN=saveni-deploy \
             -keyout "$dir/transfer.key" -out "$dir/transfer.crt" 2>/dev/null
-          printf 'TRANSFER_CERT='
-          base64 -w0 "$dir/transfer.crt"
-          printf '\n'
-
+      - uses: actions/upload-artifact@v4
+        with:
+          name: saveni-${{ github.run_id }}-certificate
+          path: ${{ runner.temp }}/saveni/transfer.crt
+          retention-days: 1
+      - name: Prepare the VPS
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/saveni"
           await_artifact() {
             local name=$1 artifact
             for _ in {1..100}; do
@@ -116,9 +122,26 @@ jobs:
           cd /opt/saveni
           .venv/bin/python -c 'import bot,media'
           REMOTE
-          echo VPS_PREPARED
-          await_artifact "saveni-$GITHUB_RUN_ID-activate"
-          grep -qx activate "$dir/transfer"
+          echo prepared > "$dir/status"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: saveni-${{ github.run_id }}-prepared
+          path: ${{ runner.temp }}/saveni/status
+          retention-days: 1
+      - name: Activate on the VPS
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/saveni"
+          for _ in {1..100}; do
+            artifact=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+              -f name="saveni-$GITHUB_RUN_ID-activate" --jq '.artifacts[] | select(.expired == false) | .id' | head -1)
+            if [[ -n "$artifact" ]]; then break; fi
+            sleep 5
+          done
+          test -n "$artifact"
+          ssh_cmd=(ssh -i "$dir/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts"
+            -o ConnectTimeout=10 "root@$VPS_HOST")
           "${ssh_cmd[@]}" bash -s <<'REMOTE'
           set -euo pipefail
           systemctl enable --now saveni.service
