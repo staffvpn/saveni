@@ -1,0 +1,450 @@
+import asyncio
+import json
+import os
+import re
+import sys
+from html import unescape
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import getproxies, proxy_bypass
+
+import aiohttp
+from shazamio import Shazam
+
+
+SOURCES = {
+    "youtube": {"youtube.com", "youtu.be"},
+    "instagram": {"instagram.com"},
+    "soundcloud": {"soundcloud.com"},
+    "spotify": {"open.spotify.com"},
+    "yandex": {"music.yandex.ru", "music.yandex.com", "music.yandex.kz"},
+    "pinterest": {"pinterest.com", "pin.it"},
+    "tiktok": {"tiktok.com"},
+    "vk": {"vk.com", "vkvideo.ru", "vk.ru"},
+    "x": {"x.com", "twitter.com"},
+    "reddit": {"reddit.com", "redd.it"},
+}
+GALLERIES = {"instagram", "pinterest", "tiktok", "x", "reddit"}
+MUSIC = {"soundcloud", "spotify", "yandex", "vk_music"}
+PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
+MAX_UPLOAD = 49 * 1024 * 1024
+MAX_ITEMS = 25
+URL = re.compile(r'https?://[^\s<>"\']+', re.IGNORECASE)
+
+
+class MediaError(Exception):
+    pass
+
+
+def source_for(url):
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if parts.username or parts.password or parts.port is not None:
+            return None
+    except ValueError:
+        return None
+    for source, domains in SOURCES.items():
+        if any(host == domain or host.endswith("." + domain) for domain in domains):
+            return source
+    return None
+
+
+def find_link(text):
+    for match in URL.finditer(text):
+        url = match.group().rstrip(".,!?:;)]}")
+        source = source_for(url)
+        if source:
+            if source == "instagram":
+                post = re.fullmatch(r"/(reels?|p|tv)/([A-Za-z0-9_-]+)/?", urlsplit(url).path)
+                if post:
+                    kind, shortcode = post.groups()
+                    url = f"https://www.instagram.com/{'reel' if kind == 'reels' else kind}/{shortcode}/"
+            if source == "vk" and (
+                re.search(r"(?:^|[/=?&])audio(?:-?\d|s(?:[/?&#]|$)|[?&#]|$)", url)
+                or "/music/" in urlsplit(url).path or "/playlist/" in urlsplit(url).path
+            ):
+                source = "vk_music"
+            elif source == "vk" and re.search(r"(?:/|[?&]w=)wall-?\d+_\d+", url):
+                source = "vk_wall"
+            return url, source
+    return None
+
+
+async def run(*args, timeout=100, allow_failure=False):
+    process = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout)
+    except (TimeoutError, asyncio.CancelledError):
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+        raise
+    if process.returncode and not allow_failure:
+        raise MediaError("Источник не отдал файл. Проверьте ссылку и доступность публикации.")
+    return output
+
+
+def ytdlp():
+    return (sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-warnings",
+            "--compat-options", "no-certifi", "--no-cache-dir", "--socket-timeout", "15", "--retries", "1",
+            "--js-runtimes", "node", "--no-progress")
+
+
+async def gallery_info(url):
+    output = await run(sys.executable, "-m", "gallery_dl", "--ignore-config", "-j",
+                       "--range", "1-26", "--", url, allow_failure=True)
+    try:
+        records = json.loads(output)
+    except ValueError:
+        return [], ""
+    if not isinstance(records, list):
+        return [], ""
+    items = [row for row in records if isinstance(row, list) and len(row) == 3 and row[0] == 3
+             and isinstance(row[1], str) and isinstance(row[2], dict)]
+    description = next((str(row[2][key]) for row in items
+                        for key in ("description", "caption", "content")
+                        if isinstance(row[2], dict) and isinstance(row[2].get(key), str)
+                        and row[2][key].strip()), "")
+    return items, description
+
+
+async def inspect_gallery(url):
+    items, description = await gallery_info(url)
+    extensions = [
+        "." + str(metadata["extension"]).lower().lstrip(".")
+        if metadata.get("extension") else Path(urlsplit(link).path).suffix.lower()
+        for _, link, metadata in items
+    ]
+    photos = sum(ext in PICTURES for ext in extensions)
+    videos = sum(ext in {".mp4", ".mkv", ".webm", ".mov", ".m4v"} for ext in extensions)
+    audio = any(ext in {".mp3", ".m4a", ".aac", ".opus", ".ogg"} for ext in extensions)
+    if photos or videos or audio:
+        details = items[0][2]
+        audio = audio or bool(videos)
+    else:
+        details = await ytdlp_metadata(url)
+        entries = details.get("entries")
+        entries = entries if isinstance(entries, list) else [details]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            formats = entry.get("formats") or [entry]
+            has_video = any(isinstance(fmt, dict) and (
+                fmt.get("vcodec") not in {None, "none"} or
+                (fmt.get("ext") in {"mp4", "webm", "mov", "m4v"} and fmt.get("vcodec") != "none")
+            ) for fmt in formats)
+            videos += has_video
+            audio = audio or any(isinstance(fmt, dict) and (
+                fmt.get("acodec") not in {None, "none"} or fmt.get("ext") in {"mp3", "m4a", "aac", "opus"}
+                or (has_video and fmt.get("vcodec") != "none" and fmt.get("acodec") is None)
+            ) for fmt in formats)
+        description = description or details.get("description") or ""
+    if not (photos or videos or audio or description):
+        raise MediaError("Не удалось получить вложения публикации. Проверьте, что ссылка открывается без входа.")
+    author = next((str(value) for value in (details.get("username"), details.get("owner"),
+                                          details.get("channel"), details.get("uploader"))
+                   if isinstance(value, str) and value.strip()), "")
+    if author:
+        author = author.strip()[:80]
+        if re.fullmatch(r"[a-zA-Z0-9._]+", author):
+            author = "@" + author
+    parts = []
+    if videos:
+        parts.append(f"{videos} видео")
+    if photos:
+        parts.append(f"{photos} фото")
+    if audio and not videos:
+        parts.append("есть звук")
+    if description:
+        parts.append("есть текст")
+    summary = ", ".join(parts)
+    if author:
+        summary = f"{author} · {summary}"
+    available = {action for action, present in (
+        ("video", videos), ("photos", photos), ("text", description),
+        ("audio", audio), ("recognize", audio),
+    ) if present}
+    if photos + videos + bool(audio) + bool(description) > 1:
+        available.add("all")
+    return f"{summary}\n\nЧто прислать?", available
+
+
+async def inspect(url, source):
+    if source != "spotify":
+        item = await ytdlp_metadata(url)
+        title = item.get("title")
+        if isinstance(title, str) and title:
+            return f"{title[:250]}\nЧто прислать?"
+    return "Что прислать?"
+
+
+async def ytdlp_metadata(url, *, single_video=False):
+    mode = ("--no-playlist", "--ignore-no-formats-error") if single_video else (
+        "--flat-playlist", "--playlist-end", "1",
+    )
+    raw = await run(*ytdlp(), *mode, "--dump-single-json", "--", url, allow_failure=True)
+    try:
+        item = json.loads(raw)
+    except ValueError:
+        return {}
+    return item if isinstance(item, dict) else {}
+
+
+async def download_ytdlp(url, directory, audio=False, height=None, playlist=False, timeout=240):
+    options = [
+        "--paths", str(directory), "-o", "%(playlist_index|0)s-%(id)s.%(ext)s",
+        "--max-filesize", "49M", "--no-mtime",
+    ]
+    options += ["--yes-playlist", "--playlist-end", str(MAX_ITEMS)] if playlist else ["--no-playlist"]
+    if audio:
+        options += ["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "2"]
+    else:
+        ceiling = height or 1080
+        options += ["-f", f"bv*[height<={ceiling}]+ba/b[height<={ceiling}]/b[height<=?{ceiling}]",
+                    "--merge-output-format", "mp4"]
+    await run(*ytdlp(), *options, "--", url, timeout=timeout, allow_failure=True)
+    return ready_files(directory)
+
+
+def ready_files(directory):
+    extensions = PICTURES | {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3"}
+    return sorted(path for path in directory.rglob("*")
+                  if path.is_file() and path.suffix.lower() in extensions
+                  and 0 < path.stat().st_size <= MAX_UPLOAD)[:MAX_ITEMS]
+
+
+async def extract_audio(path, target, seconds=None):
+    limit = ["-t", str(seconds)] if seconds else []
+    await run("ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(path),
+              *limit, "-vn", "-codec:a", "libmp3lame", str(target), timeout=70)
+    return target
+
+
+async def fetch(url, source, directory, action):
+    if source == "youtube" and action == "text":
+        metadata = await ytdlp_metadata(url, single_video=True)
+        if not metadata:
+            raise MediaError("Не удалось открыть ролик YouTube и получить его описание.")
+        description = metadata.get("description")
+        if not isinstance(description, str) or not description.strip():
+            raise MediaError("У этого ролика нет описания.")
+        return [], description
+    if source == "youtube" and action == "thumbnail":
+        await run(*ytdlp(), "--no-playlist", "--ignore-no-formats-error", "--skip-download",
+                  "--write-thumbnail", "--paths", str(directory), "-o", "thumbnail.%(ext)s",
+                  "--", url, allow_failure=True)
+        images = [path for path in ready_files(directory) if path.suffix.lower() in PICTURES]
+        if not images:
+            raise MediaError("Не удалось скачать обложку ролика YouTube.")
+        return images, ""
+    if source == "spotify":
+        return await spotify_tracks(url, directory), ""
+    if source in GALLERIES:
+        items, description = await gallery_info(url) if action in {"text", "all"} else ([], "")
+        if not description and (action == "text" or action == "all" and source == "instagram"):
+            description = (await ytdlp_metadata(url)).get("description") or ""
+        if action == "text":
+            if not description:
+                raise MediaError("У этой публикации не удалось получить текст.")
+            return [], description
+        await run(sys.executable, "-m", "gallery_dl", "--ignore-config", "-D",
+                  str(directory), "--range", f"1-{MAX_ITEMS}", "--", url,
+                  timeout=180, allow_failure=True)
+        files = ready_files(directory)
+        if not any(path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"} for path in files) and (
+            action in {"audio", "video", "recognize"} or not files
+            or any(Path(urlsplit(item[1]).path).suffix.lower() in {".mp4", ".webm", ".mov"} for item in items)
+        ):
+            await download_ytdlp(url, directory)
+            files = ready_files(directory)
+        photos = [path for path in files if path.suffix.lower() in PICTURES]
+        videos = [path for path in files if path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}]
+        if action == "photos":
+            return photos, ""
+        if action == "video":
+            return videos, ""
+        audio = [path for path in files if path.suffix.lower() in {".mp3", ".m4a"}]
+        if action == "recognize":
+            return (audio or videos)[:1], ""
+        if action in {"audio", "all"}:
+            for index, path in enumerate(videos):
+                try:
+                    audio.append(await extract_audio(path, directory / f"audio-{index + 1}.mp3"))
+                except MediaError:
+                    continue
+        return (audio if action == "audio" else list(dict.fromkeys(files + audio))), description
+    if source == "vk_music":
+        return await vk_music(url, directory), ""
+    height = int(action) if action.isdecimal() else None
+    files = await download_ytdlp(url, directory, audio=action == "audio" or source in MUSIC,
+                                 height=height, playlist=source in MUSIC or source == "vk_wall")
+    if source == "yandex" and not files:
+        raise MediaError("Не удалось получить аудиофайл из Яндекс Музыки по этой ссылке.")
+    return files, ""
+
+
+async def vk_music(url, directory):
+    # The VK audio extractor supports public wall posts. For a direct
+    # music page, look for a separately available recording by its metadata.
+    files = await download_ytdlp(url, directory, audio=True, playlist=True)
+    if files:
+        return files
+    try:
+        async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(url, allow_redirects=False) as response:
+                if response.status != 200:
+                    raise MediaError("VK не открыл трек. Пришлите название и исполнителя для поиска MP3.")
+                html = (await response.content.read(256 * 1024)).decode("utf-8", errors="replace")
+    except aiohttp.ClientHttpProxyError as error:
+        raise MediaError("Сервер бота не может открыть VK. Пришлите название и исполнителя для поиска MP3.") from error
+    except (aiohttp.ClientError, TimeoutError) as error:
+        raise MediaError("VK не ответил. Пришлите название и исполнителя для поиска MP3.") from error
+    tags = re.findall(r"<meta\b[^>]+>", html, flags=re.IGNORECASE)
+    title = ""
+    for tag in tags:
+        if re.search(r"""(?:name|property)=["']og:title["']""", tag, re.IGNORECASE):
+            value = re.search(r"""content=(["'])(.*?)\1""", tag, re.IGNORECASE)
+            if value:
+                title = unescape(value.group(2)).strip()
+                break
+    if not title or re.search(r"вконтакте|вход|авторизация|vk музыка", title, re.IGNORECASE):
+        raise MediaError("VK не отдал название трека. Пришлите публичный пост с аудио или название песни.")
+    return await download_ytdlp(f"ytsearch1:{title[:200]} official audio", directory, audio=True)
+
+
+
+async def search_songs(query):
+    async def lookup(engine):
+        try:
+            raw = await run(*ytdlp(), "--flat-playlist", "--dump-single-json",
+                            "--", f"{engine}8:{query}", timeout=40, allow_failure=True)
+            catalog = json.loads(raw)
+        except (ValueError, TimeoutError):
+            return None
+        return catalog.get("entries") if isinstance(catalog, dict) else None
+
+    soundcloud, youtube = await asyncio.gather(lookup("scsearch"), lookup("ytsearch"))
+    terms = set(re.findall(r"[^\W_]+", query.casefold()))
+    if not terms:
+        raise MediaError("Напишите название песни или имя исполнителя.")
+    minimum_overlap = len(terms) - (len(terms) > 4)
+    versions = {"instrumental", "remix", "cover", "караоке", "инструментал"}
+    matches = {}
+    for source, entries in (("soundcloud", soundcloud), ("youtube", youtube)):
+        if not isinstance(entries, list):
+            continue
+        for position, entry in enumerate(entries):
+            if not isinstance(entry, dict) or entry.get("has_drm") is True:
+                continue
+            title = entry.get("title")
+            if not isinstance(title, str) or not title.strip():
+                continue
+            artist = str(entry.get("artist") or entry.get("uploader") or entry.get("channel") or "")
+            track = entry.get("webpage_url") or entry.get("url") or ""
+            if source == "youtube" and re.fullmatch(r"[a-zA-Z0-9_-]{11}", str(track)):
+                track = f"https://www.youtube.com/watch?v={track}"
+            if not isinstance(track, str) or source_for(track) != source:
+                continue
+            words = set(re.findall(r"[^\W_]+", f"{title} {artist}".casefold()))
+            overlap = len(terms & words)
+            if overlap < minimum_overlap:
+                continue
+            if "type beat" in title.casefold() and not {"type", "beat"} <= terms:
+                continue
+            alternate = bool((words & versions) - terms)
+            priority = (overlap, not alternate, -position)
+            matches.setdefault(track, (priority, (track, source, title.strip(), artist.strip())))
+    results = [item for _, item in sorted(matches.values(), key=lambda value: value[0], reverse=True)]
+    if not results:
+        if soundcloud is None and youtube is None:
+            raise MediaError("Сервисы поиска музыки сейчас недоступны. Попробуйте позже.")
+        raise MediaError("Не нашёл совпадений. Попробуйте указать название и исполнителя.")
+    return results[:10]
+
+
+async def spotify_tracks(url, directory):
+    path = urlsplit(url).path.strip("/").split("/")
+    kind, identifier = path[-2:] if len(path) >= 2 else ("", "")
+    if kind not in {"track", "album", "playlist"} or not re.fullmatch(r"[a-zA-Z0-9]{22}", identifier):
+        raise MediaError("Пришлите ссылку Spotify на трек, альбом или плейлист.")
+    client_id = os.getenv("SPOTIFY_CLIENT_ID")
+    client_secret = os.getenv("SPOTIFY_CLIENT_SECRET")
+    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=20)) as session:
+        if kind == "track":
+            async with session.get("https://open.spotify.com/oembed", params={"url": url}) as response:
+                if response.status != 200:
+                    raise MediaError("Spotify не вернул название трека.")
+                item = await response.json(content_type=None)
+            titles = [item["title"]] if item.get("title") else []
+        else:
+            if not client_id or not client_secret:
+                raise MediaError("Для импорта альбомов и плейлистов Spotify администратору нужно подключить Spotify API.")
+            async with session.post(
+                "https://accounts.spotify.com/api/token",
+                data={"grant_type": "client_credentials"}, auth=aiohttp.BasicAuth(client_id, client_secret),
+            ) as response:
+                if response.status != 200:
+                    raise MediaError("Spotify отклонил запрос доступа к каталогу.")
+                token = (await response.json())["access_token"]
+            segment = "albums" if kind == "album" else "playlists"
+            resource = "tracks" if kind == "album" else "items"
+            endpoint = f"https://api.spotify.com/v1/{segment}/{identifier}/{resource}"
+            headers = {"Authorization": f"Bearer {token}"}
+            async with session.get(endpoint, headers=headers, params={"limit": MAX_ITEMS}) as response:
+                if response.status != 200:
+                    raise MediaError("Spotify не отдал список треков. Возможно, плейлист закрыт или ограничен для этого приложения.")
+                catalog = await response.json()
+            titles = []
+            for entry in catalog.get("items", [])[:MAX_ITEMS]:
+                track = entry if kind == "album" else entry.get("item") or entry.get("track")
+                if track and track.get("name"):
+                    artists = ", ".join(artist["name"] for artist in track.get("artists", []))
+                    titles.append(f"{artists} {track['name']}".strip())
+    files = []
+    for index, title in enumerate(titles):
+        folder = directory / str(index)
+        try:
+            files.extend(await download_ytdlp(f"ytsearch1:{title[:200]} official audio", folder, audio=True))
+        except TimeoutError:
+            if files:
+                break
+            raise
+    return files
+
+
+async def identify(sample, token, directory):
+    clip = await extract_audio(sample, directory / "recognition.mp3", seconds=12)
+    if not token:
+        return await identify_with_shazam(clip)
+
+    form = aiohttp.FormData()
+    form.add_field("api_token", token)
+    form.add_field("file", clip.read_bytes(), filename="sample.mp3", content_type="audio/mpeg")
+    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=25)) as session:
+        async with session.post("https://api.audd.io/", data=form) as response:
+            payload = await response.json(content_type=None)
+    if payload.get("status") != "success":
+        raise MediaError("Сервис распознавания временно недоступен.")
+    track = payload.get("result")
+    if not track:
+        return None
+    return "\n".join(filter(None, [f"{track.get('artist', '')} — {track.get('title', '')}",
+                                  track.get("song_link")]))
+
+
+
+async def identify_with_shazam(clip):
+    proxy = None if proxy_bypass("amp.shazam.com") else getproxies().get("https")
+    try:
+        async with asyncio.timeout(25), Shazam() as client:
+            result = await client.recognize(clip, proxy=proxy)
+    except (aiohttp.ClientError, TimeoutError) as error:
+        raise MediaError("Сервис распознавания временно недоступен. Попробуйте позже.") from error
+    track = result.get("track")
+    if not track or not track.get("title"):
+        return None
+    name = " — ".join(filter(None, [track.get("subtitle"), track["title"]]))
+    return "\n".join(filter(None, [name, track.get("url")]))

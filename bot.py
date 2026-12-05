@@ -1,0 +1,542 @@
+import asyncio
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import aiohttp
+
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.enums import ChatMemberStatus, ChatType
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
+    ReplyKeyboardMarkup,
+)
+
+from media import (
+    GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
+    find_link, identify, inspect, inspect_gallery, search_songs,
+)
+
+router = Router()
+admin_ids = {int(value) for value in os.getenv("ADMIN_IDS", "").replace(",", " ").split()}
+audd_token = os.getenv("AUDD_TOKEN")
+slots = asyncio.Semaphore(3)
+active = set()
+offers = {}
+admin_input = {}
+db = None
+
+HELP = "Как пользоваться"
+ADMIN = "Админка"
+SIGNATURE = (
+    "⚡️ Скачано через @savenibot\n"
+    "🎬 Видео, музыка и фото с любых сайтов — бесплатно"
+)
+
+MENU = {
+    "video": [("360p", "360"), ("720p", "720"), ("1080p", "1080"), ("MP3", "audio")],
+    "music": [("Прислать MP3", "audio")],
+    "vk_wall": [("Видео", "video"), ("Музыка MP3", "audio")],
+}
+
+
+def keyboard(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def main_keyboard(user_id):
+    buttons = [KeyboardButton(text=HELP)]
+    if user_id in admin_ids:
+        buttons.append(KeyboardButton(text=ADMIN))
+    return ReplyKeyboardMarkup(keyboard=[buttons], resize_keyboard=True, is_persistent=True)
+
+
+def admin_keyboard(rows):
+    return keyboard([
+        [InlineKeyboardButton(text=label, callback_data=f"manage:{action}") for label, action in row]
+        for row in rows
+    ])
+
+
+
+def register_offer(message, user_id, actions):
+    now = time.monotonic()
+    for key in [key for key, item in offers.items() if item[0] < now]:
+        offers.pop(key, None)
+    if len(offers) >= 500:
+        offers.pop(next(iter(offers)))
+    code = secrets.token_hex(8)
+    offers[code] = (now + 1800, user_id, message.chat.id, actions)
+    return code
+
+
+def channels():
+    return db.execute("SELECT id, title, url FROM channels ORDER BY title").fetchall()
+
+
+def is_member(member):
+    return member.status not in {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED} and (
+        member.status != ChatMemberStatus.RESTRICTED or member.is_member
+    )
+
+
+
+def init_statistics(connection):
+    connection.executescript("""
+        CREATE TABLE IF NOT EXISTS user_activity (
+            user_id INTEGER PRIMARY KEY,
+            last_seen INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS group_activity (
+            chat_id INTEGER PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS daily_requests (
+            day TEXT NOT NULL,
+            source TEXT NOT NULL,
+            success INTEGER NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (day, source, success)
+        );
+    """)
+
+
+def record_activity(chat, user_id):
+    with db:
+        db.execute("""
+            INSERT INTO user_activity VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET last_seen = MAX(last_seen, excluded.last_seen)
+        """, (user_id, int(time.time())))
+        if chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
+            db.execute("INSERT OR IGNORE INTO group_activity VALUES (?)", (chat.id,))
+
+
+def record_request(source, success):
+    with db:
+        db.execute("""
+            INSERT INTO daily_requests VALUES (date('now'), ?, ?, 1)
+            ON CONFLICT(day, source, success) DO UPDATE SET count = count + 1
+        """, (source, success))
+
+
+async def show_statistics(message):
+    now = int(time.time())
+    total, today, week = db.execute("""
+        SELECT COUNT(*), COUNT(CASE WHEN last_seen >= ? THEN 1 END),
+               COUNT(CASE WHEN last_seen >= ? THEN 1 END)
+        FROM user_activity
+    """, (now - 86400, now - 7 * 86400)).fetchone()
+    groups, = db.execute("SELECT COUNT(*) FROM group_activity").fetchone()
+    rows = db.execute("""
+        SELECT source, SUM(count), SUM(CASE WHEN success THEN count ELSE 0 END)
+        FROM daily_requests GROUP BY source ORDER BY SUM(count) DESC, source
+    """).fetchall()
+    requests = sum(row[1] for row in rows)
+    successful = sum(row[2] for row in rows)
+    names = {
+        "youtube": "YouTube", "instagram": "Instagram", "soundcloud": "SoundCloud",
+        "spotify": "Spotify", "yandex": "Яндекс Музыка", "pinterest": "Pinterest",
+        "tiktok": "TikTok", "vk": "VK", "x": "X / Twitter", "reddit": "Reddit",
+        "search": "Поиск по названию", "recognition": "Распознавание по файлу",
+    }
+    details = "\n".join(f"• {names.get(source, source)} — {passed} из {count} успешно"
+                        for source, count, passed in rows)
+    text = (
+        f"Статистика СЕЙВНИ\n\n"
+        f"Пользователи — {total}\n"
+        f"Активны за 24 часа — {today}\n"
+        f"Активны за 7 дней — {week}\n"
+        f"Группы с запросами — {groups}\n\n"
+        f"Завершённые запросы — {requests}\n"
+        f"Успешные — {successful}\n"
+        f"Без результата или с ошибкой — {requests - successful}"
+    )
+    if details:
+        text += f"\n\nПо источникам\n{details}"
+    await message.answer(text, reply_markup=admin_keyboard([
+        [("Обновить", "stats"), ("В админку", "home")],
+    ]))
+
+
+async def authorize(message, bot, user_id, notify=True):
+    record_activity(message.chat, user_id)
+    if user_id in admin_ids:
+        return True
+    required_channels = channels()
+    if not required_channels:
+        if notify:
+            await message.reply("Доступ пока закрыт. Администратор настраивает обязательные каналы.")
+        return False
+    missing = []
+    for channel_id, title, url in required_channels:
+        try:
+            member = await bot.get_chat_member(channel_id, user_id)
+        except TelegramAPIError:
+            if notify:
+                await message.reply("Сейчас не удаётся проверить подписку. Попробуйте позже.")
+            return False
+        if not is_member(member):
+            missing.append([InlineKeyboardButton(text=title, url=url)])
+    if missing and notify:
+        missing.append([InlineKeyboardButton(text="Проверить подписку", callback_data="subscription")])
+        await message.reply("Подпишитесь на каналы, чтобы пользоваться СЕЙВНИ.",
+                            reply_markup=keyboard(missing))
+    return not missing
+
+
+async def send_file(message, path):
+    if path.stat().st_size > MAX_UPLOAD:
+        return
+    upload = FSInputFile(path)
+    suffix = path.suffix.lower()
+    if suffix == ".mp3":
+        await message.reply_audio(upload, caption=SIGNATURE)
+    elif suffix == ".mp4":
+        await message.reply_video(upload, caption=SIGNATURE, supports_streaming=True)
+    else:
+        await message.reply_document(upload, caption=SIGNATURE)
+
+
+
+async def send_track_result(message, sample, directory):
+    track = await identify(sample, audd_token, directory)
+    if track:
+        await message.reply(f"{track}\n\n{SIGNATURE}")
+    else:
+        await message.reply("Не удалось узнать трек по этому фрагменту.")
+    return bool(track)
+
+
+async def perform(message, user_id, job, source=None):
+    if user_id in active or len(active) >= 12:
+        await message.reply("Уже есть активная задача или очередь заполнена. Попробуйте чуть позже.")
+        return
+    active.add(user_id)
+    success = False
+    try:
+        async with slots, asyncio.timeout(420):
+            with TemporaryDirectory(prefix="saveni-") as directory:
+                success = await job(Path(directory)) is not False
+    except MediaError as error:
+        await message.reply(str(error))
+    except TimeoutError:
+        await message.reply("Источник слишком долго отвечает. Попробуйте позже.")
+    except Exception as error:
+        logging.warning("Media task failed: %s", type(error).__name__)
+        await message.reply("Не удалось обработать запрос. Попробуйте другую ссылку или файл.")
+    finally:
+        active.discard(user_id)
+        if source is not None:
+            record_request(source, success)
+
+
+async def process_link(message, user_id, url, source, action):
+    async def job(directory):
+        files, description = await fetch(url, source, directory, action)
+        if not files and not description:
+            if action == "audio":
+                raise MediaError("Не удалось скачать MP3 для этой записи. Попробуйте другую версию.")
+            raise MediaError("Не удалось получить файл выбранного типа из этой публикации.")
+        if action == "recognize":
+            return await send_track_result(message, files[0], directory)
+        for path in files:
+            await send_file(message, path)
+        for offset in range(0, len(description), 3500):
+            await message.reply(f"{description[offset:offset + 3500]}\n\n{SIGNATURE}")
+    await perform(message, user_id, job, "vk" if source.startswith("vk") else source)
+
+
+@router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
+@router.message(F.chat.type == ChatType.PRIVATE, F.text == HELP)
+async def start(message, bot):
+    admin_input.pop(message.from_user.id, None)
+    if await authorize(message, bot, message.from_user.id):
+        await message.answer(
+            "👋 Пришлите ссылку — я скачаю:\n\n"
+            "▶️ YouTube — видео, MP3, описание и обложка\n"
+            "📸 Instagram — фото, видео, Reels, карусели, текст и звук\n"
+            "🎵 Музыка — напишите название песни, и я поищу MP3\n"
+            "🔎 Что за песня? Пришлите голосовое, кружок или видео\n"
+            "☁️ SoundCloud — треки и плейлисты\n"
+            "🟢 Spotify — треки, альбомы и плейлисты через поиск записей\n"
+            "🟡 Яндекс Музыка — треки и альбомы\n"
+            "📌 Pinterest — оригинальные картинки и видео\n"
+            "📱 TikTok — видео и фото-карусели со звуком, если он доступен\n"
+            "🎞 VK Видео, VK Музыка, X/Twitter и Reddit\n\n"
+            "👥 Добавьте меня в группу — буду скачивать ролики по ссылкам прямо в чат.",
+            reply_markup=main_keyboard(message.from_user.id),
+        )
+
+
+@router.callback_query(F.data == "subscription")
+async def check_subscription(query, bot):
+    await query.answer()
+    if query.message and await authorize(query.message, bot, query.from_user.id):
+        await query.message.reply(
+            "Доступ открыт. Пришлите ссылку или название песни.",
+            reply_markup=main_keyboard(query.from_user.id) if query.message.chat.type == ChatType.PRIVATE else None,
+        )
+
+
+async def show_admin(message):
+    required = channels()
+    rows = [[("Добавить канал", "add"), ("Статистика", "stats")]]
+    if required:
+        rows.append([("Удалить канал", "remove"), ("Опубликовать пост", "post")])
+    summary = "\n".join(f"• {title}" for _, title, _ in required) or "Каналы пока не добавлены."
+    await message.answer(f"Обязательные каналы\n{summary}", reply_markup=admin_keyboard(rows))
+
+
+@router.message(Command("admin"), F.chat.type == ChatType.PRIVATE, F.from_user.id.in_(admin_ids))
+@router.message(F.chat.type == ChatType.PRIVATE, F.from_user.id.in_(admin_ids), F.text == ADMIN)
+async def admin(message):
+    admin_input.pop(message.from_user.id, None)
+    await show_admin(message)
+
+
+@router.callback_query(F.data.startswith("manage:"))
+async def manage_channels(query):
+    if (query.from_user.id not in admin_ids or not query.message
+            or query.message.chat.type != ChatType.PRIVATE):
+        await query.answer("Доступ закрыт.", show_alert=True)
+        return
+    await query.answer()
+    user_id = query.from_user.id
+    action, _, identifier = query.data.removeprefix("manage:").partition(":")
+    admin_input.pop(user_id, None)
+    message = query.message
+    cancel = [("Отмена", "home")]
+    if action == "stats":
+        await show_statistics(message)
+    elif action == "home":
+        await show_admin(message)
+    elif action == "add":
+        admin_input[user_id] = ("add", None)
+        await message.answer(
+            "Добавь бота в администраторы канала. Затем пришли @имя или https://t.me/имя. "
+            "Для закрытого канала пришли числовой ID и ссылку-приглашение через пробел.",
+            reply_markup=admin_keyboard([cancel]),
+        )
+    elif action in {"remove", "post"}:
+        rows = [[(title[:60], f"{action}_channel:{channel_id}")]
+                for channel_id, title, _ in channels()]
+        await message.answer("Выбери канал.", reply_markup=admin_keyboard(rows + [cancel]))
+    elif action in {"remove_channel", "post_channel", "delete"} and re.fullmatch(r"-?\d+", identifier):
+        channel_id = int(identifier)
+        channel = next((row for row in channels() if row[0] == channel_id), None)
+        if channel is None:
+            await message.answer("Канал уже удалён.")
+            await show_admin(message)
+        elif action == "remove_channel":
+            await message.answer(
+                f"Убрать «{channel[1]}» из обязательных подписок?",
+                reply_markup=admin_keyboard([[("Удалить", f"delete:{channel_id}")], cancel]),
+            )
+        elif action == "delete":
+            with db:
+                db.execute("DELETE FROM channels WHERE id = ?", (channel_id,))
+            await message.answer("Канал удалён из обязательных подписок.")
+            await show_admin(message)
+        else:
+            admin_input[user_id] = ("post", channel_id)
+            await message.answer(
+                f"Пришли текст. Бот опубликует его в канале «{channel[1]}».",
+                reply_markup=admin_keyboard([cancel]),
+            )
+
+
+async def add_channel(message, bot, text):
+    parts = text.split(maxsplit=1)
+    if not parts:
+        await message.answer("Пришли адрес канала.")
+        return False
+    reference = parts[0]
+    public_url = re.fullmatch(r"https?://t\.me/([a-zA-Z0-9_]+)/?", reference)
+    if public_url:
+        reference = f"@{public_url[1]}"
+    chat_ref = int(reference) if reference.lstrip("-").isdigit() else reference
+    try:
+        chat = await bot.get_chat(chat_ref)
+        own = await bot.get_chat_member(chat.id, bot.id)
+    except TelegramAPIError:
+        await message.answer("Канал недоступен. Проверь адрес и права бота, затем пришли его ещё раз.")
+        return False
+    if chat.type != ChatType.CHANNEL or own.status not in {
+        ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR,
+    }:
+        await message.answer("Добавь бота в администраторы канала, затем пришли адрес ещё раз.")
+        return False
+    url = f"https://t.me/{chat.username}" if chat.username else parts[1] if len(parts) == 2 else ""
+    if not re.fullmatch(r"https://t\.me/(?:\+|joinchat/)?[\w-]+/?", url):
+        await message.answer("Для закрытого канала пришли ID и действующую ссылку-приглашение.")
+        return False
+    with db:
+        db.execute("INSERT OR REPLACE INTO channels VALUES (?, ?, ?)", (chat.id, chat.title, url))
+    await message.answer(f"Добавлен обязательный канал «{chat.title}».")
+    return True
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE, F.from_user.id.in_(admin_ids), F.text,
+    lambda message: message.from_user.id in admin_input,
+)
+async def receive_admin_input(message, bot):
+    user_id = message.from_user.id
+    action, channel_id = admin_input.pop(user_id)
+    if action == "add":
+        success = await add_channel(message, bot, message.text.strip())
+    elif not any(row[0] == channel_id for row in channels()):
+        await message.answer("Канал уже удалён.")
+        success = True
+    else:
+        try:
+            await bot.send_message(channel_id, message.text)
+        except TelegramAPIError:
+            await message.answer("Публикация не прошла. Проверь права бота и длину текста.")
+            success = False
+        else:
+            await message.answer("Публикация отправлена.")
+            success = True
+    if success:
+        await show_admin(message)
+    else:
+        admin_input.setdefault(user_id, (action, channel_id))
+
+
+@router.callback_query(F.data.startswith("media:"))
+async def choose(query, bot):
+    _, code, action = query.data.split(":", maxsplit=2)
+    offer = offers.get(code)
+    if not offer or offer[0] < time.monotonic() or not query.message:
+        await query.answer("Меню истекло. Пришлите запрос заново.", show_alert=True)
+        return
+    _, user_id, chat_id, actions = offer
+    if query.from_user.id != user_id or query.message.chat.id != chat_id or action not in actions:
+        await query.answer("Это меню для автора запроса.", show_alert=True)
+        return
+    await query.answer()
+    if await authorize(query.message, bot, user_id):
+        url, source, operation = actions[action]
+        await process_link(query.message, user_id, url, source, operation)
+
+
+@router.message(F.chat.type == ChatType.PRIVATE, F.voice | F.video_note | F.video | F.audio)
+async def recognize_message(message, bot):
+    if message.chat.type != ChatType.PRIVATE or not await authorize(message, bot, message.from_user.id):
+        return
+    media = message.voice or message.video_note or message.video or message.audio
+    if media.file_size and media.file_size > 20 * 1024 * 1024:
+        await message.reply("Пришлите фрагмент до 20 МБ.")
+        return
+
+    async def job(directory):
+        sample = directory / "sample"
+        await bot.download(media, destination=sample)
+        return await send_track_result(message, sample, directory)
+    await perform(message, message.from_user.id, job, "recognition")
+
+
+@router.message(F.text | F.caption)
+async def incoming(message, bot):
+    text = (message.text or message.caption or "").strip()
+    if not message.from_user or text.startswith("/"):
+        return
+    user_id = message.from_user.id
+    private = message.chat.type == ChatType.PRIVATE
+    found = find_link(text)
+    if not found and not private:
+        return
+    if not await authorize(message, bot, user_id):
+        return
+    if not found:
+        if "://" in text or not 2 <= len(text) <= 140:
+            await message.reply("Пришлите ссылку на поддерживаемую платформу или название песни.")
+            return
+
+        async def search(directory):
+            tracks = await search_songs(text)
+            actions = {str(i): (url, source, "audio") for i, (url, source, _, _) in enumerate(tracks)}
+            code = register_offer(message, user_id, actions)
+            buttons = []
+            for i, (_, source, title, artist) in enumerate(tracks):
+                name = f"{title} · {artist}" if artist and artist.casefold() not in title.casefold() else title
+                platform = "SoundCloud" if source == "soundcloud" else "YouTube"
+                buttons.append([InlineKeyboardButton(
+                    text=f"{name[:64]} · {platform}", callback_data=f"media:{code}:{i}",
+                )])
+            await message.reply("Выберите запись для скачивания в MP3.", reply_markup=keyboard(buttons))
+        await perform(message, user_id, search, "search")
+        return
+    url, source = found
+    if not private:
+        await process_link(message, user_id, url, source, "audio" if source in MUSIC else "all")
+        return
+    async def show_offer(directory):
+        if source in GALLERIES:
+            prompt, available = await inspect_gallery(url)
+            choices = [(label, action) for label, action in (
+                ("🎬 Видео", "video"), ("📷 Фото", "photos"), ("📝 Текст", "text"),
+                ("🎵 Звук", "audio"), ("🔎 Что за песня?", "recognize"),
+            ) if action in available]
+        else:
+            prompt = await inspect(url, source)
+            menu = "music" if source in MUSIC else "vk_wall" if source == "vk_wall" else "video"
+            choices = list(MENU[menu])
+            if source == "youtube":
+                choices.extend([("📝 Текст", "text"), ("🖼 Обложка", "thumbnail")])
+            available = {action for _, action in choices}
+        code = register_offer(message, user_id, {action: (url, source, action) for action in available})
+        buttons = [InlineKeyboardButton(text=label, callback_data=f"media:{code}:{action}")
+                   for label, action in choices]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        if "all" in available:
+            rows.append([InlineKeyboardButton(text="📦 Всё сразу", callback_data=f"media:{code}:all")])
+        await message.reply(prompt, reply_markup=keyboard(rows))
+    await perform(message, user_id, show_offer)
+
+
+class EnvironmentSession(AiohttpSession):
+    """Use the host's HTTP proxy and certificate trust when configured."""
+
+    client = None
+
+    async def create_session(self):
+        if self.client is None or self.client.closed:
+            self.client = aiohttp.ClientSession(trust_env=True)
+        return self.client
+
+    async def close(self):
+        if self.client is not None and not self.client.closed:
+            await self.client.close()
+            await asyncio.sleep(0.25)
+
+
+async def main():
+    global db
+    token = os.environ.get("BOT_TOKEN")
+    if not token or not admin_ids:
+        raise SystemExit("Set BOT_TOKEN and ADMIN_IDS before starting.")
+    data = Path(os.getenv("DATA_DIR", "data"))
+    data.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(data / "settings.sqlite3") as db:
+        db.execute("CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL)")
+        init_statistics(db)
+        async with Bot(token, session=EnvironmentSession()) as bot:
+            dispatcher = Dispatcher()
+            dispatcher.include_router(router)
+            await dispatcher.start_polling(
+                bot, polling_timeout=15, allowed_updates=dispatcher.resolve_used_update_types(),
+            )
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.WARNING)
+    logging.getLogger("aiogram.dispatcher").setLevel(logging.INFO)
+    asyncio.run(main())
