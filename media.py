@@ -816,44 +816,96 @@ async def search_songs(query):
     return results
 
 
-async def spotify_tracks(url, directory):
+def find_track_list(node):
+    if isinstance(node, dict):
+        if isinstance(node.get("trackList"), list):
+            return node["trackList"]
+        node = list(node.values())
+    if isinstance(node, list):
+        for child in node:
+            found = find_track_list(child)
+            if found is not None:
+                return found
+    return None
+
+
+async def spotify_embed_titles(session, kind, identifier):
+    """Read the public embed player: works without API keys for albums and playlists."""
+    async with session.get(f"https://open.spotify.com/embed/{kind}/{identifier}",
+                           headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                                  "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}) as response:
+        if response.status != 200:
+            return []
+        html = (await response.content.read(4 * 1024 * 1024)).decode("utf-8", errors="replace")
+    match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
+    try:
+        tracks = find_track_list(json.loads(match[1])) if match else None
+    except ValueError:
+        tracks = None
+    titles = []
+    for track in tracks or []:
+        if isinstance(track, dict) and isinstance(track.get("title"), str) and track["title"].strip():
+            artists = track.get("subtitle") if isinstance(track.get("subtitle"), str) else ""
+            titles.append(f"{artists} {track['title']}".strip())
+    return titles[:MAX_ITEMS]
+
+
+async def spotify_api_titles(session, kind, identifier):
+    client_id = os.getenv("SPOTIFY_CLIENT_ID")
+    client_secret = os.getenv("SPOTIFY_CLIENT_SECRET")
+    if not client_id or not client_secret:
+        return []
+    async with session.post(
+        "https://accounts.spotify.com/api/token",
+        data={"grant_type": "client_credentials"}, auth=aiohttp.BasicAuth(client_id, client_secret),
+    ) as response:
+        if response.status != 200:
+            return []
+        token = (await response.json())["access_token"]
+    segment = "albums" if kind == "album" else "playlists"
+    resource = "tracks" if kind == "album" else "items"
+    async with session.get(f"https://api.spotify.com/v1/{segment}/{identifier}/{resource}",
+                           headers={"Authorization": f"Bearer {token}"},
+                           params={"limit": MAX_ITEMS}) as response:
+        if response.status != 200:
+            return []
+        catalog = await response.json()
+    titles = []
+    for entry in catalog.get("items", [])[:MAX_ITEMS]:
+        track = entry if kind == "album" else entry.get("item") or entry.get("track")
+        if track and track.get("name"):
+            artists = ", ".join(artist["name"] for artist in track.get("artists", []))
+            titles.append(f"{artists} {track['name']}".strip())
+    return titles
+
+
+async def spotify_titles(url):
     path = urlsplit(url).path.strip("/").split("/")
     kind, identifier = path[-2:] if len(path) >= 2 else ("", "")
     if kind not in {"track", "album", "playlist"} or not re.fullmatch(r"[a-zA-Z0-9]{22}", identifier):
         raise MediaError("Пришлите ссылку Spotify на трек, альбом или плейлист.")
-    client_id = os.getenv("SPOTIFY_CLIENT_ID")
-    client_secret = os.getenv("SPOTIFY_CLIENT_SECRET")
-    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=20)) as session:
-        if kind == "track":
-            async with session.get("https://open.spotify.com/oembed", params={"url": url}) as response:
-                if response.status != 200:
-                    raise MediaError("Spotify не вернул название трека.")
-                item = await response.json(content_type=None)
-            titles = [item["title"]] if item.get("title") else []
-        else:
-            if not client_id or not client_secret:
-                raise MediaError("Для импорта альбомов и плейлистов Spotify администратору нужно подключить Spotify API.")
-            async with session.post(
-                "https://accounts.spotify.com/api/token",
-                data={"grant_type": "client_credentials"}, auth=aiohttp.BasicAuth(client_id, client_secret),
-            ) as response:
-                if response.status != 200:
-                    raise MediaError("Spotify отклонил запрос доступа к каталогу.")
-                token = (await response.json())["access_token"]
-            segment = "albums" if kind == "album" else "playlists"
-            resource = "tracks" if kind == "album" else "items"
-            endpoint = f"https://api.spotify.com/v1/{segment}/{identifier}/{resource}"
-            headers = {"Authorization": f"Bearer {token}"}
-            async with session.get(endpoint, headers=headers, params={"limit": MAX_ITEMS}) as response:
-                if response.status != 200:
-                    raise MediaError("Spotify не отдал список треков. Возможно, плейлист закрыт или ограничен для этого приложения.")
-                catalog = await response.json()
-            titles = []
-            for entry in catalog.get("items", [])[:MAX_ITEMS]:
-                track = entry if kind == "album" else entry.get("item") or entry.get("track")
-                if track and track.get("name"):
-                    artists = ", ".join(artist["name"] for artist in track.get("artists", []))
-                    titles.append(f"{artists} {track['name']}".strip())
+    try:
+        async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=20)) as session:
+            if kind == "track":
+                async with session.get("https://open.spotify.com/oembed", params={"url": url}) as response:
+                    item = await response.json(content_type=None) if response.status == 200 else {}
+                titles = [item["title"]] if item.get("title") else []
+                embedded = await spotify_embed_titles(session, kind, identifier)
+                if embedded:
+                    titles = embedded[:1]
+            else:
+                titles = await spotify_api_titles(session, kind, identifier)
+                if not titles:
+                    titles = await spotify_embed_titles(session, kind, identifier)
+    except (aiohttp.ClientError, TimeoutError, ValueError, KeyError):
+        raise MediaError("Spotify сейчас не отвечает. Попробуйте позже.") from None
+    if not titles:
+        raise MediaError("Spotify не отдал список треков. Проверьте, что плейлист открыт для всех.")
+    return titles
+
+
+async def spotify_tracks(url, directory):
+    titles = await spotify_titles(url)
     files = []
     for index, title in enumerate(titles):
         folder = directory / str(index)

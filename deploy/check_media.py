@@ -90,6 +90,17 @@ async def report(label, test):
         print(f"{label} | OK | {result}")
 
 
+async def check_spotify():
+    from media import spotify_titles
+    results = []
+    for kind, url in (("track", "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"),
+                      ("album", "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"),
+                      ("playlist", "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")):
+        titles = await spotify_titles(url)
+        results.append(f"{kind} {len(titles)}: {titles[0]}")
+    return "; ".join(results)
+
+
 async def main():
     youtube = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
     checks = [
@@ -102,6 +113,7 @@ async def main():
             "https://api.soundcloud.com/tracks/soundcloud%3Atracks%3A2016755567")),
         ("Instagram Reels", check_file("instagram", "video",
             "https://www.instagram.com/reel/DgXnq0_g5bZ/")),
+        ("Spotify without keys", check_spotify()),
         ("Shazam", check_shazam()),
         ("VK API without credentials", check_vk_api()),
         ("VK audio", check_file("vk_music", "audio", "https://vk.ru/audio456326545_456241427")),
