@@ -170,10 +170,20 @@ jobs:
             git checkout --detach "$previous"
             exit 1
           fi
+          started=$(date --iso-8601=seconds)
           systemctl restart saveni
-          sleep 6
-          if ! systemctl is-active --quiet saveni ||
-             ! journalctl -u saveni --since '12 seconds ago' --no-pager -o cat | grep 'Run polling for bot @savenibot'; then
+          ready=false
+          for _ in {1..10}; do
+            sleep 3
+            if systemctl is-active --quiet saveni &&
+               journalctl -u saveni --since "$started" --no-pager -o cat | grep 'Run polling for bot @'; then
+              ready=true
+              break
+            fi
+          done
+          if [[ "$ready" != true ]]; then
+            journalctl -u saveni --since "$started" --no-pager -o cat |
+              sed -E 's/[0-9]{8,12}:[A-Za-z0-9_-]{30,}/[redacted]/g' | tail -25
             git checkout --detach "$previous"
             systemctl restart saveni
             exit 1
