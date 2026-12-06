@@ -4,7 +4,7 @@ on:
     inputs:
       phase:
         type: choice
-        options: [prepare, update, verify, yandex, deliver, activate]
+        options: [prepare, update, verify, yandex, admin, deliver, activate]
         required: true
       host:
         description: VPS IPv4 address for prepare
@@ -39,7 +39,7 @@ jobs:
           retention-days: 1
 
   deploy:
-    if: inputs.phase == 'prepare' || inputs.phase == 'update' || inputs.phase == 'verify' || inputs.phase == 'yandex'
+    if: inputs.phase == 'prepare' || inputs.phase == 'update' || inputs.phase == 'verify' || inputs.phase == 'yandex' || inputs.phase == 'admin'
     runs-on: ubuntu-latest
     timeout-minutes: 18
     permissions:
@@ -99,6 +99,56 @@ jobs:
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts"
             -o ConnectTimeout=10 "root@$VPS_HOST")
           "${ssh_cmd[@]}" 'id -un && hostname'
+          if [[ "$PHASE" == admin ]]; then
+            admin=$(cat "$dir/admin-id")
+            [[ "$admin" =~ ^[1-9][0-9]{0,15}$ ]]
+            "${ssh_cmd[@]}" bash -s -- "$admin" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          backup=$(mktemp /etc/saveni/bot.env.XXXXXX)
+          cp /etc/saveni/bot.env "$backup"
+          trap 'rm -f -- "$backup"' EXIT
+          python3 - "$1" <<'CHECK'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          config = Path("/etc/saveni/bot.env")
+          lines = config.read_text().splitlines()
+          indices = [i for i, line in enumerate(lines) if line.startswith("ADMIN_IDS=")]
+          if len(indices) != 1:
+              raise SystemExit("Expected one ADMIN_IDS setting")
+          index = indices[0]
+          current = re.findall(r"[0-9]+", lines[index].partition("=")[2])
+          if "929887068" not in current:
+              raise SystemExit("Existing owner was not found in ADMIN_IDS")
+          if sys.argv[1] not in current:
+              current.append(sys.argv[1])
+          lines[index] = "ADMIN_IDS=" + ",".join(current)
+          with TemporaryDirectory(dir=config.parent) as temp:
+              replacement = Path(temp) / "bot.env"
+              replacement.write_text("\n".join(lines) + "\n")
+              replacement.chmod(0o600)
+              os.replace(replacement, config)
+          print("Verified existing owner and requested administrator in configuration")
+          CHECK
+          started=$(date --iso-8601=seconds)
+          systemctl restart saveni
+          for _ in {1..10}; do
+            sleep 3
+            if systemctl is-active --quiet saveni &&
+               journalctl -u saveni --since "$started" --no-pager -o cat | grep 'Run polling for bot @savenibot'; then
+              exit 0
+            fi
+          done
+          install -m 600 "$backup" /etc/saveni/bot.env
+          systemctl restart saveni
+          exit 1
+          REMOTE
+            exit 0
+          fi
           if [[ "$PHASE" == yandex ]]; then
             "${ssh_cmd[@]}" 'umask 077; install -d -m 700 /var/lib/saveni-migration; cat > /var/lib/saveni-migration/yandex-token' < "$dir/yandex-token"
             "${ssh_cmd[@]}" bash -s <<'REMOTE'
