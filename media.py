@@ -892,7 +892,9 @@ async def collection_items(url, source):
     try:
         catalog = json.loads(raw)
     except ValueError:
-        raise MediaError("Не удалось открыть плейлист. Проверьте, что он доступен всем.") from None
+        catalog = None
+    if not isinstance(catalog, dict):
+        raise MediaError("Не удалось открыть плейлист. Проверьте, что он доступен всем.")
     items = []
     for entry in catalog.get("entries") or []:
         if not isinstance(entry, dict):

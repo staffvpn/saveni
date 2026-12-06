@@ -110,8 +110,10 @@ async def check_playlists():
         try:
             items = await collection_items(url, source)
             results.append(f"{source} {len(items)}: {items[0][2] if items else '-'}")
-        except MediaError as error:
-            results.append(f"{source} error: {error}")
+        except Exception as error:
+            import traceback
+            frame = traceback.extract_tb(error.__traceback__)[-1]
+            results.append(f"{source} {type(error).__name__}: {error} at {frame.name}:{frame.lineno}")
     return "; ".join(results)
 
 
