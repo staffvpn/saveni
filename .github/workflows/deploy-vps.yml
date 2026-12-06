@@ -306,10 +306,36 @@ jobs:
           fi
           runuser -u saveni -- .venv/bin/python -u - <<'CHECK'
           import asyncio
+          import subprocess
           import time
           from pathlib import Path
           from tempfile import TemporaryDirectory
-          from media import MediaError, fetch, search_song_updates
+          from media import MediaError, fetch, search_song_updates, search_songs
+          async def check_download(query, preferred, minimum_duration, maximum_duration):
+              try:
+                  results = await search_songs(query)
+              except MediaError as error:
+                  print(f"{query}: {error}")
+                  return
+              for url, source, title, artist in sorted(results, key=lambda match: match[1] != preferred)[:4]:
+                  with TemporaryDirectory() as work:
+                      try:
+                          async with asyncio.timeout(35):
+                              files, _ = await fetch(url, source, Path(work), "audio")
+                      except (MediaError, TimeoutError) as error:
+                          print(f"{query}: {source} unavailable: {error}")
+                          continue
+                      for file in files:
+                          if file.suffix != ".mp3":
+                              continue
+                          duration = float(subprocess.check_output(
+                              ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                               "-of", "csv=p=0", str(file)], text=True))
+                          if minimum_duration <= duration <= maximum_duration:
+                              print(f"{query}: {title} — {artist}; {source}; MP3 verified; {duration:.1f}s; {file.stat().st_size} bytes")
+                              return
+              print(f"{query}: full MP3 unavailable in search results")
+
           async def main():
               with TemporaryDirectory() as work:
                   try:
@@ -322,8 +348,10 @@ jobs:
               started = time.monotonic()
               async for tracks in search_song_updates("малина"):
                   print(f"{time.monotonic()-started:.1f}s: {len(tracks)} tracks")
-                  for _, source, title, artist in tracks[:4]:
-                      print(f"{source}: {title} — {artist}")
+              await asyncio.gather(
+                  check_download("Gift Giver Loose Cannon", "youtube", 195, 220),
+                  check_download("ChipaChip Old School", "lmusic", 165, 195),
+              )
           asyncio.run(main())
           CHECK
           REMOTE

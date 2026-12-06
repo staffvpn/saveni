@@ -6,7 +6,7 @@ import sys
 import time
 from html import unescape
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import getproxies, proxy_bypass
 
 import aiohttp
@@ -21,6 +21,10 @@ SOURCES = {
     "instagram": {"instagram.com"},
     "soundcloud": {"soundcloud.com"},
     "archive": {"archive.org"},
+    "lmusic": {"lmusic.kz"},
+    "bandcamp": {"bandcamp.com"},
+    "audius": {"audius.co"},
+    "jamendo": {"jamendo.com"},
     "spotify": {"open.spotify.com"},
     "yandex": {"music.yandex.ru", "music.yandex.com", "music.yandex.kz"},
     "pinterest": {"pinterest.com", "pin.it"},
@@ -33,7 +37,7 @@ SOURCES = {
 TELEGRAM_POST = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})/(\d+)/?")
 VIDEOS = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
 GALLERIES = {"instagram", "pinterest", "tiktok", "x", "reddit"}
-MUSIC = {"soundcloud", "spotify", "yandex", "vk_music", "archive"}
+MUSIC = {"soundcloud", "spotify", "yandex", "vk_music", "archive", "lmusic", "bandcamp", "audius", "jamendo"}
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
 MAX_UPLOAD = 49 * 1024 * 1024
 MAX_ITEMS = 25
@@ -496,10 +500,17 @@ async def fetch(url, source, directory, action):
         return (audio if action == "audio" else list(dict.fromkeys(files + audio))), description
     if source == "vk_music":
         return await vk_music(url, directory), ""
+    if source == "lmusic":
+        track = LMUSIC_TRACK.fullmatch(urlsplit(url).path)
+        if not track:
+            raise MediaError("Пришлите ссылку LMusic на отдельный трек.")
+        return [await download_lmusic(track["id"], directory)], ""
     height = int(action) if action.isdecimal() else None
     files = await download_ytdlp(url, directory, audio=action == "audio" or source in MUSIC,
                                  height=height, playlist=source == "vk_wall" or source in MUSIC and is_collection(url, source),
-                                 explain_failure=action == "audio" and source in {"soundcloud", "youtube"})
+                                 explain_failure=action == "audio" and source in {
+                                     "soundcloud", "youtube", "bandcamp", "audius", "jamendo",
+                                 })
     if source == "yandex" and not files:
         raise MediaError("Яндекс Музыка не отдала файл без авторизации. Администратору нужно подключить аккаунт Яндекса.")
     return files, ""
@@ -646,15 +657,167 @@ async def published_music_title(url, source):
 
 
 SEARCH_CACHE = {}
-SEARCH_SOURCES = {"yandex": "Яндекс Музыка", "vk_music": "VK Музыка", "youtube": "YouTube",
-                  "soundcloud": "SoundCloud", "archive": "Internet Archive"}
+SEARCH_SOURCES = {
+    "yandex": "Яндекс Музыка", "vk_music": "VK Музыка",
+    "youtube": "YouTube", "soundcloud": "SoundCloud", "archive": "Internet Archive",
+    "lmusic": "LMusic", "bandcamp": "Bandcamp", "audius": "Audius", "jamendo": "Jamendo",
+}
+LMUSIC_TRACK = re.compile(r"/mp3/[\w-]+/(?P<id>[0-9]{1,12})/?")
+WEB_HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+
+def mp3_header(header):
+    return header.startswith(b"ID3") or len(header) >= 2 and header[0] == 255 and header[1] & 224 == 224
+
+
+async def download_lmusic(identifier, directory):
+    url = f"https://lmusic.kz/api/download/{identifier}"
+    path = directory / f"lmusic-{identifier}.mp3"
+    try:
+        async with aiohttp.ClientSession(trust_env=True, headers=WEB_HEADERS,
+                                         timeout=aiohttp.ClientTimeout(total=70)) as session:
+            async with session.get(url, allow_redirects=False) as response:
+                if response.status != 200 or (response.content_length or 0) > MAX_UPLOAD:
+                    raise MediaError("LMusic не выдал MP3 размером до 49 МБ.")
+                header = await response.content.readexactly(3)
+                if not mp3_header(header):
+                    raise MediaError("LMusic не выдал аудиофайл.")
+                size = len(header)
+                with path.open("wb") as file:
+                    file.write(header)
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        size += len(chunk)
+                        if size > MAX_UPLOAD:
+                            raise MediaError("MP3 превышает 49 МБ.")
+                        file.write(chunk)
+    except (aiohttp.ClientError, TimeoutError, asyncio.IncompleteReadError) as error:
+        raise MediaError("Не удалось скачать MP3 с LMusic.") from error
+    return path
+
+
+async def lmusic_entry(session, url):
+    track = LMUSIC_TRACK.fullmatch(urlsplit(url).path)
+    async with session.get(url, allow_redirects=False) as response:
+        if response.status != 200:
+            return None
+        page = await response.text(errors="replace")
+    endpoint = f'/api/download/{track["id"]}'
+    if f'href="{endpoint}"' not in page:
+        return None
+    scripts = re.findall(r'<script type="application/ld\+json">\s*(.*?)</script>', page, re.S)
+    for script in scripts:
+        try:
+            recording = json.loads(script)
+        except ValueError:
+            continue
+        if isinstance(recording, dict) and recording.get("@type") == "MusicRecording":
+            break
+    else:
+        return None
+    artists = recording.get("byArtist") or []
+    if isinstance(artists, dict):
+        artists = [artists]
+    return {"title": recording.get("name"), "uploader": [artist["name"] for artist in artists
+            if isinstance(artist, dict) and isinstance(artist.get("name"), str)], "url": url}
+
+
+async def search_lmusic(query):
+    async with aiohttp.ClientSession(trust_env=True, headers=WEB_HEADERS,
+                                     timeout=aiohttp.ClientTimeout(total=5)) as session:
+        async with session.get("https://lmusic.kz/search", params={"q": query}) as response:
+            response.raise_for_status()
+            page = await response.text(errors="replace")
+        tracks = dict.fromkeys(re.findall(r'href="(/mp3/[\w-]+/[0-9]{1,12})"', page))
+        entries = await asyncio.gather(*(lmusic_entry(session, "https://lmusic.kz" + path)
+                                         for path in list(tracks)[:8]), return_exceptions=True)
+    return [entry for entry in entries if isinstance(entry, dict)]
+
+
+async def search_audius(query):
+    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=6)) as session:
+        async with session.get("https://api.audius.co/v1/tracks/search",
+                               params={"query": query, "limit": 12}) as response:
+            response.raise_for_status()
+            tracks = (await response.json()).get("data", [])
+    entries = []
+    for track in tracks:
+        identifier = track.get("id")
+        if (not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9]{1,32}", identifier)
+                or not track.get("is_available") or not track.get("is_streamable")
+                or track.get("stream_conditions")):
+            continue
+        entries.append({
+            "title": track.get("title"), "uploader": (track.get("user") or {}).get("name"),
+            "url": f"https://api.audius.co/v1/tracks/{identifier}/stream",
+        })
+    return entries
+
+
+def public_music_page(link):
+    try:
+        url = urlsplit(link)
+        if url.scheme != "https" or not url.hostname or url.port is not None or url.username is not None:
+            return None
+    except ValueError:
+        return None
+    host, path = url.hostname, url.path.rstrip("/")
+    if host in {"youtube.com", "www.youtube.com", "music.youtube.com", "youtu.be"}:
+        video_id = path.removeprefix("/") if host == "youtu.be" else parse_qs(url.query).get("v", [""])[0]
+        if (host == "youtu.be" or path == "/watch") and re.fullmatch(r"[a-zA-Z0-9_-]{11}", video_id):
+            return "youtube", f"https://www.youtube.com/watch?v={video_id}"
+    if host in {"lmusic.kz", "www.lmusic.kz"} and LMUSIC_TRACK.fullmatch(path):
+        return "lmusic", f"https://lmusic.kz{path}"
+    if re.fullmatch(r"[a-z0-9-]+\.bandcamp\.com", host) and re.fullmatch(r"/track/[\w.-]+", path):
+        return "bandcamp", f"https://{host}{path}"
+    if host in {"jamendo.com", "www.jamendo.com"} and re.fullmatch(r"/track/[0-9]+(?:/[\w.-]+)?", path):
+        return "jamendo", f"https://www.jamendo.com{path}"
+    return None
+
+
+async def search_music_web(query):
+    async with aiohttp.ClientSession(trust_env=True, headers=WEB_HEADERS,
+                                     timeout=aiohttp.ClientTimeout(total=6)) as session:
+        async with session.get("https://lite.duckduckgo.com/lite/", params={"q": f"{query} mp3"}) as response:
+            if response.status != 200:
+                return []
+            page = await response.text(errors="replace")
+        candidates = {}
+        for tag in re.findall(r"<a\s[^>]*['\"]result-link['\"][^>]*>", page, re.I):
+            href = re.search(r'\bhref="([^"]+)"', tag, re.I)
+            if not href:
+                continue
+            link = unescape(href[1])
+            if link.startswith(("//duckduckgo.com/l/?", "https://duckduckgo.com/l/?")):
+                link = parse_qs(urlsplit(link).query).get("uddg", [""])[0]
+            if candidate := public_music_page(link):
+                candidates[candidate] = None
+
+        async def verify(source, url):
+            if source == "lmusic":
+                return await lmusic_entry(session, url)
+            async with asyncio.timeout(7):
+                info = await ytdlp_metadata(url, single_video=True)
+            if info.get("extractor_key", "").casefold() != source or info.get("has_drm"):
+                return None
+            formats = info.get("formats") or []
+            if not any(fmt.get("acodec") != "none" and "preview" not in str(fmt.get("format_id", "")).lower()
+                       and not fmt.get("has_drm") for fmt in formats):
+                return None
+            return {"title": info.get("track") or info.get("title"), "artist": info.get("artist"), "url": url}
+
+        selected = list(candidates)[:6]
+        results = await asyncio.gather(*(verify(*candidate) for candidate in selected), return_exceptions=True)
+    return [(source, entry) for (source, _), entry in zip(selected, results) if isinstance(entry, dict)]
+
+
 SEARCH_TOKENS = {"yandex": "YANDEX_MUSIC_TOKEN", "vk_music": "VK_AUDIO_TOKEN"}
 
 
 def active_search_sources():
     """Yandex and VK search need account tokens; the other catalogs are public."""
     return [source for source in SEARCH_SOURCES
-            if source not in SEARCH_TOKENS or os.getenv(SEARCH_TOKENS[source])]
+            if source not in {"bandcamp", "jamendo"}
+            and (source not in SEARCH_TOKENS or os.getenv(SEARCH_TOKENS[source]))]
 
 
 async def search_vk(query):
@@ -741,6 +904,10 @@ async def lookup_songs(source, query):
         return await search_yandex(query)
     if source == "vk_music":
         return await search_vk(query)
+    if source == "lmusic":
+        return await search_lmusic(query)
+    if source == "audius":
+        return await search_audius(query)
     engine = "ytsearch" if source == "youtube" else "scsearch"
     search_query = f"{query} песня music" if source == "youtube" else query
     raw = await run(*ytdlp(), "--flat-playlist", "--dump-single-json",
@@ -768,7 +935,7 @@ def match_songs(source, entries, terms):
         track = entry.get("webpage_url") or entry.get("url") or ""
         if source == "youtube" and re.fullmatch(r"[a-zA-Z0-9_-]{11}", str(track)):
             track = f"https://www.youtube.com/watch?v={track}"
-        found = find_link(track) if isinstance(track, str) else None
+        found = find_link(track) if isinstance(track, str) and track.startswith("https://") else None
         if not found or found[1] != source and source_for(track) != source:
             continue
         words = set(re.findall(r"[^\W_]+", f"{title} {artist}".casefold()))
@@ -788,29 +955,43 @@ async def search_song_updates(query):
         yield cached[1]
         return
 
-    terms = set(re.findall(r"[^\W_]+", normalized))
+    main_query = " ".join(re.sub(r"\s*\((?:feat\.?|ft\.?|featuring)\s+[^)]*\)", " ", query,
+                                 flags=re.I).split()) or query
+    terms = set(re.findall(r"[^\W_]+", main_query.casefold()))
     if not terms:
         raise MediaError("Напишите название песни или имя исполнителя.")
 
     async def lookup(source):
         try:
-            entries = await lookup_songs(source, query)
+            entries = await lookup_songs(source, main_query)
         except (aiohttp.ClientError, ValueError, TimeoutError, YandexMusicError):
             return False, []
         return isinstance(entries, list), match_songs(source, entries, terms)
 
+    async def lookup_web():
+        try:
+            entries = await search_music_web(main_query)
+        except (aiohttp.ClientError, ValueError, TimeoutError):
+            return False, []
+        grouped = {}
+        for source, entry in entries:
+            grouped.setdefault(source, []).append(entry)
+        return True, [match for source, tracks in grouped.items() for match in match_songs(source, tracks, terms)[:3]]
+
     tasks = [asyncio.create_task(lookup(source)) for source in active_search_sources()]
+    tasks.append(asyncio.create_task(lookup_web()))
     results = []
+    seen = set()
     connected = False
     try:
         for finished in asyncio.as_completed(tasks):
             ok, matches = await finished
             connected |= ok
-            if matches:
-                results.extend(matches[:min(6, 12 - len(results))])
+            additions = [match for match in matches if match[0] not in seen][:4]
+            if additions:
+                seen.update(match[0] for match in additions)
+                results.extend(additions)
                 yield list(results)
-            if len(results) >= 12:
-                break
     finally:
         for task in tasks:
             task.cancel()
