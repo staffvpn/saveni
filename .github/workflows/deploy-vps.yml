@@ -122,8 +122,8 @@ jobs:
               raise SystemExit("Expected one ADMIN_IDS setting")
           index = indices[0]
           current = re.findall(r"[0-9]+", lines[index].partition("=")[2])
-          if "929887068" not in current:
-              raise SystemExit("Existing owner was not found in ADMIN_IDS")
+          if not current:
+              raise SystemExit("No existing administrator in ADMIN_IDS")
           if sys.argv[1] not in current:
               current.append(sys.argv[1])
           lines[index] = "ADMIN_IDS=" + ",".join(current)
