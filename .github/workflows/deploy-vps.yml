@@ -4,7 +4,7 @@ on:
     inputs:
       phase:
         type: choice
-        options: [prepare, deliver, activate]
+        options: [prepare, verify, deliver, activate]
         required: true
       host:
         description: VPS IPv4 address for prepare
@@ -17,7 +17,7 @@ on:
 permissions: {}
 jobs:
   transfer:
-    if: inputs.phase != 'prepare'
+    if: inputs.phase == 'deliver' || inputs.phase == 'activate'
     runs-on: ubuntu-latest
     steps:
       - name: Save encrypted transfer or activation marker
@@ -39,7 +39,7 @@ jobs:
           retention-days: 1
 
   deploy:
-    if: inputs.phase == 'prepare'
+    if: inputs.phase == 'prepare' || inputs.phase == 'verify'
     runs-on: ubuntu-latest
     timeout-minutes: 18
     permissions:
@@ -98,6 +98,15 @@ jobs:
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts"
             -o ConnectTimeout=10 "root@$VPS_HOST")
           "${ssh_cmd[@]}" 'id -un && hostname'
+          if [[ "${{ inputs.phase }}" == verify ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/contents/deploy/check_media.py?ref=$GITHUB_SHA" --jq .content |
+              base64 -d | "${ssh_cmd[@]}" 'systemctl is-active --quiet saveni && cd /opt/saveni && runuser -u saveni -- .venv/bin/python -u -' |
+              tee "$dir/report"
+            report_sha=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/blobs" \
+              -f "content=$(cat "$dir/report")" -f encoding=utf-8 --jq .sha)
+            printf 'report_sha=%s\n' "$report_sha" >> "$GITHUB_ENV"
+            exit 0
+          fi
           tar -czf - -C "$dir" .env settings.sqlite3 | "${ssh_cmd[@]}" \
             'umask 077; install -d -m 700 /var/lib/saveni-migration; tar -xzf - -C /var/lib/saveni-migration'
           "${ssh_cmd[@]}" bash -s -- "$GITHUB_SHA" <<'REMOTE'
@@ -128,11 +137,19 @@ jobs:
           REMOTE
           echo prepared > "$dir/status"
       - uses: actions/upload-artifact@v4
+        if: inputs.phase == 'verify'
+        with:
+          name: saveni-${{ github.run_id }}-report-${{ env.report_sha }}
+          path: ${{ runner.temp }}/saveni/report
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: inputs.phase == 'prepare'
         with:
           name: saveni-${{ github.run_id }}-prepared
           path: ${{ runner.temp }}/saveni/status
           retention-days: 1
       - name: Activate on the VPS
+        if: inputs.phase == 'prepare'
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/saveni"
