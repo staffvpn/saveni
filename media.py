@@ -323,6 +323,18 @@ async def ytdlp_metadata(url, *, single_video=False):
     return item if isinstance(item, dict) else {}
 
 
+# Artist and title for the MP3 tags: catalog fields first, then "Artist - Song" from the
+# video title, without channel suffixes and "(Official Video)"-style notes.
+TAG_OPTIONS = (
+    "--parse-metadata", "%(artist,creator,uploader|)s:%(meta_artist)s",
+    "--parse-metadata", "%(track,title|)s:%(meta_title)s",
+    "--parse-metadata", r"title:(?P<meta_artist>.+?)\s+[-–—]\s+(?P<meta_title>.+)",
+    "--replace-in-metadata", "meta_artist", r"(?i)\s*(?:-\s*topic|vevo|official)$", "",
+    "--replace-in-metadata", "meta_title",
+    r"(?i)\s*[(\[][^)\]]*(?:official|video|audio|lyric|клип|премьера|visualizer)[^)\]]*[)\]]", "",
+)
+
+
 async def download_ytdlp(url, directory, audio=False, height=None, playlist=False,
                          timeout=240, explain_failure=False):
     options = [
@@ -332,7 +344,10 @@ async def download_ytdlp(url, directory, audio=False, height=None, playlist=Fals
     options += ["--yes-playlist", "--playlist-end", str(MAX_ITEMS)] if playlist else ["--no-playlist"]
     if audio:
         options += ["-f", "bestaudio[format_id!*=preview]/best[format_id!*=preview]",
-                    "-x", "--audio-format", "mp3", "--audio-quality", "2"]
+                    "-x", "--audio-format", "mp3", "--audio-quality", "2",
+                    # Telegram shows the ID3 title and artist; without them it shows the file name.
+                    "-o", "%(playlist_index|0)s-%(artist,creator,uploader|Unknown).60B - %(track,title).90B.%(ext)s",
+                    "--embed-metadata", *TAG_OPTIONS]
     else:
         ceiling = height or 1080
         options += ["-f", f"bv*[height<={ceiling}]+ba/b[height<={ceiling}]/b[height<=?{ceiling}]",
