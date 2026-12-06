@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Плейлист</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #111214);
+    --bg2: var(--tg-theme-secondary-bg-color, #1c1d21);
+    --text: var(--tg-theme-text-color, #f2f2f2);
+    --hint: var(--tg-theme-hint-color, #8b8d93);
+    --accent: var(--tg-theme-button-color, #3a86ff);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --line: color-mix(in srgb, var(--hint) 22%, transparent);
+    --danger: var(--tg-theme-destructive-text-color, #ff5a52);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; }
+  body { padding-bottom: calc(150px + env(safe-area-inset-bottom)); }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+  svg { display: block; }
+
+  header { padding: 22px 18px 14px; }
+  .label { font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--hint); }
+  h1 { margin: 4px 0 2px; font-size: 30px; font-weight: 750; letter-spacing: -.02em; }
+  .meta { color: var(--hint); font-size: 14px; min-height: 19px; }
+
+  .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 6px 18px 18px; }
+  .action { display: flex; align-items: center; justify-content: center; gap: 8px; height: 48px;
+    border-radius: 14px; font-weight: 650; background: var(--bg2); }
+  .action.primary { background: var(--accent); color: var(--accent-text); }
+  .action.on { box-shadow: inset 0 0 0 2px var(--accent); color: var(--accent); }
+  .action:disabled { opacity: .4; }
+  .action:active { transform: scale(.98); }
+
+  ol { list-style: none; margin: 0; padding: 0 8px; }
+  li { display: grid; grid-template-columns: 34px 1fr auto 36px; align-items: center; gap: 8px;
+    padding: 9px 6px 9px 10px; border-radius: 12px; }
+  li:active { background: var(--bg2); }
+  li.current { background: var(--bg2); }
+  .num { color: var(--hint); font-size: 14px; text-align: center; font-variant-numeric: tabular-nums; }
+  li.current .num { color: var(--accent); }
+  .names { min-width: 0; }
+  .title, .artist { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title { font-weight: 560; }
+  li.current .title { color: var(--accent); }
+  .artist { color: var(--hint); font-size: 14px; }
+  .time { color: var(--hint); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .remove { width: 36px; height: 36px; display: grid; place-items: center; color: var(--hint); border-radius: 10px; }
+  .remove:active { color: var(--danger); }
+
+  .bars { display: flex; gap: 2px; align-items: flex-end; height: 14px; justify-content: center; }
+  .bars i { width: 3px; background: var(--accent); border-radius: 1px; animation: eq 0.9s infinite ease-in-out; }
+  .bars i:nth-child(2) { animation-delay: -.3s; } .bars i:nth-child(3) { animation-delay: -.6s; }
+  .paused .bars i { animation-play-state: paused; }
+  @keyframes eq { 0%, 100% { height: 4px; } 50% { height: 14px; } }
+
+  .empty { margin: 40px 24px; text-align: center; color: var(--hint); }
+  .empty b { display: block; color: var(--text); font-size: 18px; margin-bottom: 6px; }
+
+  .player { position: fixed; left: 0; right: 0; bottom: 0; padding: 10px 16px calc(12px + env(safe-area-inset-bottom));
+    background: color-mix(in srgb, var(--bg2) 92%, transparent); backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px); border-top: 1px solid var(--line); transform: translateY(110%);
+    transition: transform .25s ease; }
+  .player.show { transform: none; }
+  .now { display: flex; align-items: center; gap: 12px; }
+  .now .names { flex: 1; }
+  .controls { display: flex; align-items: center; gap: 4px; }
+  .ctl { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; }
+  .ctl.play { background: var(--accent); color: var(--accent-text); }
+  .ctl:active { transform: scale(.94); }
+  .seek { display: grid; grid-template-columns: 38px 1fr 38px; align-items: center; gap: 8px; margin-top: 8px;
+    font-size: 12px; color: var(--hint); font-variant-numeric: tabular-nums; }
+  .seek span:last-child { text-align: right; }
+  input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; border-radius: 2px;
+    background: linear-gradient(var(--accent), var(--accent)) 0/var(--p, 0%) 100% no-repeat, var(--line); }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%;
+    background: var(--accent); }
+  input[type=range]::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: 50%; background: var(--accent); }
+
+  .toast { position: fixed; left: 50%; top: 16px; transform: translate(-50%, -150%); background: var(--text);
+    color: var(--bg); padding: 9px 14px; border-radius: 12px; font-size: 14px; transition: transform .25s; max-width: 90%; }
+  .toast.show { transform: translate(-50%, 0); }
+</style>
+</head>
+<body>
+<header>
+  <div class="label">СЕЙВНИ</div>
+  <h1>Мой плейлист</h1>
+  <div class="meta" id="meta">Загрузка...</div>
+</header>
+
+<div class="actions">
+  <button class="action primary" id="playAll" disabled>
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>
+    <span id="playAllText">Слушать</span>
+  </button>
+  <button class="action" id="shuffle" disabled>
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
+    Перемешать
+  </button>
+</div>
+
+<ol id="list"></ol>
+<div class="empty" id="empty" hidden>
+  <b>Плейлист пуст</b>
+  Нажмите «В плейлист» под любым треком в боте, и он появится здесь.
+</div>
+
+<div class="player" id="player">
+  <div class="now">
+    <div class="names">
+      <div class="title" id="nowTitle"></div>
+      <div class="artist" id="nowArtist"></div>
+    </div>
+    <div class="controls">
+      <button class="ctl" id="prev" aria-label="Предыдущий">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h2v14H6zM20 5v14L9 12z"/></svg>
+      </button>
+      <button class="ctl play" id="toggle" aria-label="Пауза">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" id="toggleIcon"></svg>
+      </button>
+      <button class="ctl" id="next" aria-label="Следующий">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M16 5h2v14h-2zM4 5v14l11-7z"/></svg>
+      </button>
+    </div>
+  </div>
+  <div class="seek">
+    <span id="cur">0:00</span>
+    <input type="range" id="bar" min="0" max="1000" value="0" aria-label="Позиция">
+    <span id="dur">0:00</span>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<audio id="audio" preload="auto"></audio>
+
+<script>
+const tg = window.Telegram?.WebApp;
+tg?.ready(); tg?.expand();
+const $ = (id) => document.getElementById(id);
+const audio = $("audio");
+const ICON_PLAY = '<path d="M7 4.5v15l13-7.5z"/>';
+const ICON_PAUSE = '<path d="M6 4h4v16H6zM14 4h4v16h-4z"/>';
+
+let tracks = [];      // playlist in saved order
+let order = [];       // indices into tracks in play order
+let pos = -1;         // position in order
+let shuffled = false;
+
+const fmt = (s) => { s = Math.max(0, Math.floor(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+const tap = () => tg?.HapticFeedback?.impactOccurred("light");
+const current = () => (pos >= 0 ? tracks[order[pos]] : null);
+
+function toast(text) {
+  const el = $("toast"); el.textContent = text; el.classList.add("show");
+  clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove("show"), 2200);
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, { ...options, headers: { "X-Init-Data": tg?.initData || "", "Content-Type": "application/json" } });
+  if (!response.ok) throw new Error(await response.text());
+  return response.json();
+}
+
+function shuffle(list) {
+  for (let i = list.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [list[i], list[j]] = [list[j], list[i]]; }
+  return list;
+}
+
+function render() {
+  const total = tracks.reduce((sum, t) => sum + (t.duration || 0), 0);
+  $("meta").textContent = tracks.length ? `${tracks.length} ${plural(tracks.length)} · ${Math.round(total / 60)} мин` : "";
+  $("empty").hidden = tracks.length > 0;
+  $("playAll").disabled = $("shuffle").disabled = !tracks.length;
+  $("shuffle").classList.toggle("on", shuffled);
+  const playing = current();
+  $("playAllText").textContent = playing && !audio.paused && !shuffled ? "Пауза" : "Слушать";
+  const list = $("list"); list.innerHTML = "";
+  tracks.forEach((t, i) => {
+    const li = document.createElement("li");
+    const isCurrent = playing && playing.id === t.id;
+    li.className = (isCurrent ? "current" : "") + (isCurrent && audio.paused ? " paused" : "");
+    li.innerHTML = `<div class="num">${isCurrent ? '<div class="bars"><i></i><i></i><i></i></div>' : i + 1}</div>
+      <div class="names"><div class="title"></div><div class="artist"></div></div>
+      <div class="time">${t.duration ? fmt(t.duration) : ""}</div>
+      <button class="remove" aria-label="Убрать"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>`;
+    li.querySelector(".title").textContent = t.title;
+    li.querySelector(".artist").textContent = t.performer || "Неизвестный исполнитель";
+    li.addEventListener("click", () => { tap(); startFrom(i); });
+    li.querySelector(".remove").addEventListener("click", (e) => { e.stopPropagation(); remove(t); });
+    list.appendChild(li);
+  });
+}
+
+function plural(n) {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return "трек";
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return "трека";
+  return "треков";
+}
+
+function updatePlayer() {
+  const t = current();
+  $("player").classList.toggle("show", !!t);
+  if (!t) return;
+  $("nowTitle").textContent = t.title;
+  $("nowArtist").textContent = t.performer || "Неизвестный исполнитель";
+  $("toggleIcon").innerHTML = audio.paused ? ICON_PLAY : ICON_PAUSE;
+  if ("mediaSession" in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.performer || "", album: "СЕЙВНИ" });
+  }
+}
+
+function play(at) {
+  pos = (at + order.length) % order.length;
+  const t = current();
+  audio.src = t.src;
+  audio.play().catch(() => {});
+  updatePlayer(); render();
+}
+
+function startFrom(index) {
+  if (shuffled) order = [index, ...shuffle(tracks.map((_, i) => i).filter((i) => i !== index))];
+  else order = tracks.map((_, i) => i);
+  play(shuffled ? 0 : index);
+}
+
+function toggle() {
+  if (!current()) return;
+  if (audio.paused) audio.play().catch(() => {}); else audio.pause();
+}
+
+$("playAll").addEventListener("click", () => {
+  tap();
+  if (current() && !shuffled) { toggle(); return; }
+  shuffled = false; startFrom(0);
+});
+$("shuffle").addEventListener("click", () => {
+  tap(); shuffled = true;
+  order = shuffle(tracks.map((_, i) => i)); play(0);
+});
+$("toggle").addEventListener("click", () => { tap(); toggle(); });
+$("next").addEventListener("click", () => { tap(); if (order.length) play(pos + 1); });
+$("prev").addEventListener("click", () => {
+  tap(); if (!order.length) return;
+  if (audio.currentTime > 3) audio.currentTime = 0; else play(pos - 1);
+});
+
+const bar = $("bar");
+let seeking = false;
+bar.addEventListener("input", () => { seeking = true; bar.style.setProperty("--p", bar.value / 10 + "%");
+  $("cur").textContent = fmt((bar.value / 1000) * (audio.duration || 0)); });
+bar.addEventListener("change", () => { if (audio.duration) audio.currentTime = (bar.value / 1000) * audio.duration; seeking = false; });
+audio.addEventListener("timeupdate", () => {
+  if (seeking || !audio.duration) return;
+  bar.value = (audio.currentTime / audio.duration) * 1000;
+  bar.style.setProperty("--p", (audio.currentTime / audio.duration) * 100 + "%");
+  $("cur").textContent = fmt(audio.currentTime); $("dur").textContent = fmt(audio.duration);
+});
+audio.addEventListener("loadstart", () => { $("cur").textContent = "0:00"; $("dur").textContent = "..."; bar.value = 0; bar.style.setProperty("--p", "0%"); });
+audio.addEventListener("play", () => { updatePlayer(); render(); });
+audio.addEventListener("pause", () => { updatePlayer(); render(); });
+audio.addEventListener("ended", () => play(pos + 1));
+audio.addEventListener("error", () => {
+  if (!current()) return;
+  toast("Не удалось загрузить трек, включаю следующий");
+  if (order.length > 1) setTimeout(() => play(pos + 1), 1200);
+});
+
+if ("mediaSession" in navigator) {
+  navigator.mediaSession.setActionHandler("play", toggle);
+  navigator.mediaSession.setActionHandler("pause", toggle);
+  navigator.mediaSession.setActionHandler("nexttrack", () => play(pos + 1));
+  navigator.mediaSession.setActionHandler("previoustrack", () => play(pos - 1));
+}
+
+function remove(t) {
+  const confirm = tg?.showConfirm ? (text, cb) => tg.showConfirm(text, cb) : (text, cb) => cb(window.confirm(text));
+  confirm(`Убрать «${t.title}» из плейлиста?`, async (ok) => {
+    if (!ok) return;
+    try { await api("api/remove", { method: "POST", body: JSON.stringify({ id: t.id }) }); }
+    catch { toast("Не получилось убрать трек"); return; }
+    const playing = current();
+    const queue = order.map((i) => tracks[i].id).filter((id) => id !== t.id);
+    tracks = tracks.filter((x) => x.id !== t.id);
+    order = queue.map((id) => tracks.findIndex((x) => x.id === id));
+    if (playing && playing.id === t.id) { audio.pause(); audio.removeAttribute("src"); pos = -1; order = []; }
+    else if (playing) pos = queue.indexOf(playing.id);
+    updatePlayer(); render(); toast("Трек убран");
+  });
+}
+
+async function load() {
+  try {
+    const data = await api("api/playlist");
+    const playing = current();
+    tracks = data.tracks;
+    if (playing) {
+      const index = tracks.findIndex((t) => t.id === playing.id);
+      order = shuffled ? [index, ...shuffle(tracks.map((_, i) => i).filter((i) => i !== index))] : tracks.map((_, i) => i);
+      pos = index >= 0 ? (shuffled ? 0 : index) : -1;
+    }
+    render(); updatePlayer();
+  } catch (error) {
+    $("meta").textContent = tg?.initData ? "Не удалось загрузить плейлист. Попробуйте позже." : "Откройте плейлист из бота СЕЙВНИ.";
+  }
+}
+
+tg?.onEvent?.("activated", load);
+load();
+</script>
+</body>
+</html>

@@ -4,7 +4,7 @@ on:
     inputs:
       phase:
         type: choice
-        options: [prepare, update, verify, yandex, admin, deliver, activate]
+        options: [prepare, update, verify, yandex, admin, webapp, deliver, activate]
         required: true
       host:
         description: VPS IPv4 address for prepare
@@ -39,7 +39,7 @@ jobs:
           retention-days: 1
 
   deploy:
-    if: inputs.phase == 'prepare' || inputs.phase == 'update' || inputs.phase == 'verify' || inputs.phase == 'yandex' || inputs.phase == 'admin'
+    if: inputs.phase == 'prepare' || inputs.phase == 'update' || inputs.phase == 'verify' || inputs.phase == 'yandex' || inputs.phase == 'admin' || inputs.phase == 'webapp'
     runs-on: ubuntu-latest
     timeout-minutes: 18
     permissions:
@@ -212,6 +212,65 @@ jobs:
           sleep 6
           systemctl is-active --quiet saveni
           journalctl -u saveni --since '12 seconds ago' --no-pager -o cat | grep 'Run polling for bot @savenibot'
+          REMOTE
+            exit 0
+          fi
+          if [[ "$PHASE" == webapp ]]; then
+            "${ssh_cmd[@]}" bash -s -- "$GITHUB_SHA" "$VPS_HOST" <<'REMOTE'
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          domain="${2//./-}.sslip.io"
+          cd /opt/saveni
+          git fetch origin main
+          git checkout --detach "$1"
+          .venv/bin/pip install -q -r requirements.txt
+          if ! command -v caddy >/dev/null; then
+            apt-get update -qq
+            apt-get install -y -qq caddy >/dev/null 2>&1 || {
+              apt-get install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gpg >/dev/null
+              curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key |
+                gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+              curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
+                > /etc/apt/sources.list.d/caddy-stable.list
+              apt-get update -qq
+              apt-get install -y -qq caddy >/dev/null
+            }
+          fi
+          printf '%s {\n\tencode gzip\n\treverse_proxy 127.0.0.1:8080\n}\n' "$domain" > /etc/caddy/Caddyfile
+          if command -v ufw >/dev/null && ufw status | grep -q active; then
+            ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null
+          fi
+          systemctl enable -q caddy
+          systemctl restart caddy
+          python3 - "https://$domain/" <<'CONFIG'
+          import os, sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          config = Path("/etc/saveni/bot.env")
+          lines = [line for line in config.read_text().splitlines() if not line.startswith("WEBAPP_URL=")]
+          with TemporaryDirectory(dir=config.parent) as temp:
+              replacement = Path(temp) / "bot.env"
+              replacement.write_text("\n".join([*lines, f"WEBAPP_URL={sys.argv[1]}"]) + "\n")
+              replacement.chmod(0o600)
+              os.replace(replacement, config)
+          CONFIG
+          started=$(date --iso-8601=seconds)
+          systemctl restart saveni
+          for _ in {1..10}; do
+            sleep 3
+            journalctl -u saveni --since "$started" --no-pager -o cat | grep -q 'Run polling for bot @' && break
+          done
+          journalctl -u saveni --since "$started" --no-pager -o cat | grep 'Run polling\|Playlist app\|Menu button' || true
+          for _ in {1..20}; do
+            if curl -fsS -o /dev/null "https://$domain/"; then
+              echo "HTTPS ready: https://$domain/"
+              curl -s -o /dev/null -w 'API without login: %{http_code}\n' "https://$domain/api/playlist"
+              exit 0
+            fi
+            sleep 3
+          done
+          journalctl -u caddy --no-pager -o cat | tail -15
+          exit 1
           REMOTE
             exit 0
           fi

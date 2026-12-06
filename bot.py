@@ -20,9 +20,12 @@ from aiogram.types import (
     ChatMemberUpdated, ChosenInlineResult, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
     InlineQuery, InlineQueryResultArticle, InlineQueryResultCachedAudio, InlineQueryResultsButton,
     InputMediaAudio, InputMediaPhoto, InputMediaVideo, InputTextMessageContent, KeyboardButton,
-    ReplyKeyboardMarkup,
+    MenuButtonWebApp, ReplyKeyboardMarkup, WebAppInfo,
 )
 
+from webapp import (
+    PlaylistServer, add_to_playlist, init_playlists, save_track, track_by_file,
+)
 from media import (
     GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
     find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
@@ -32,6 +35,7 @@ from media import (
 router = Router()
 admin_ids = {int(value) for value in os.getenv("ADMIN_IDS", "").replace(",", " ").split()}
 audd_token = os.getenv("AUDD_TOKEN")
+webapp_url = os.getenv("WEBAPP_URL", "").strip()
 slots = asyncio.Semaphore(3)
 active = set()
 offers = {}
@@ -41,6 +45,7 @@ bot_username = "savenibot"
 db = None
 
 HELP = "Как пользоваться"
+PLAYLIST = "Мой плейлист"
 ADMIN = "Админка"
 ADD_GROUP = "Добавить бота в группу"
 SIGNATURE = "Скачано через @savenibot\nhttps://t.me/savenibot"
@@ -64,12 +69,20 @@ def keyboard(rows):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def playlist_markup(track_id=None):
+    data = f"pl:{track_id}" if track_id else "pl"
+    return keyboard([[InlineKeyboardButton(text="В плейлист", callback_data=data)]])
+
+
 def main_keyboard(user_id):
     buttons = [KeyboardButton(text=HELP)]
     if user_id in admin_ids:
         buttons.append(KeyboardButton(text=ADMIN))
+    rows = [buttons, [KeyboardButton(text=ADD_GROUP)]]
+    if webapp_url:
+        rows.insert(0, [KeyboardButton(text=PLAYLIST, web_app=WebAppInfo(url=webapp_url))])
     return ReplyKeyboardMarkup(
-        keyboard=[buttons, [KeyboardButton(text=ADD_GROUP)]],
+        keyboard=rows,
         resize_keyboard=True, is_persistent=True,
     )
 
@@ -306,7 +319,7 @@ async def send_file(message, path):
     suffix = path.suffix.lower()
     try:
         if suffix == ".mp3":
-            await message.reply_audio(upload, caption=SIGNATURE)
+            await message.reply_audio(upload, caption=SIGNATURE, reply_markup=playlist_markup())
         elif suffix == ".mp4":
             await message.reply_video(upload, caption=SIGNATURE, supports_streaming=True)
         elif suffix in ALBUM_PHOTOS and path.stat().st_size <= PHOTO_LIMIT:
@@ -771,8 +784,10 @@ async def inline_search(query: InlineQuery, bot):
         result_id = sha1(url.encode()).hexdigest()[:32]
         file_id = cached_audio(url)
         if file_id:
+            track_id = track_by_file(db, file_id)
             results.append(InlineQueryResultCachedAudio(
-                id=result_id, audio_file_id=file_id, caption=SIGNATURE))
+                id=result_id, audio_file_id=file_id, caption=SIGNATURE,
+                reply_markup=playlist_markup(track_id) if track_id else None))
             continue
         remember_inline(result_id, (url, source, title, artist))
         name = f"{artist} — {title}" if artist and artist.casefold() not in title.casefold() else title
@@ -788,6 +803,26 @@ async def inline_search(query: InlineQuery, bot):
             text="Ничего не нашлось. Уточните название", start_parameter="inline"))
         return
     await query.answer(results, cache_time=120, is_personal=True)
+
+
+@router.callback_query(F.data.regexp(r"^pl(?::\d+)?$"))
+async def add_track(query):
+    """Any listener can save the track under a message to their own playlist."""
+    _, _, identifier = query.data.partition(":")
+    audio = getattr(query.message, "audio", None) if query.message else None
+    if audio:
+        track_id = save_track(db, audio)
+    elif identifier:
+        track_id = int(identifier)
+        if not db.execute("SELECT 1 FROM tracks WHERE id = ?", (track_id,)).fetchone():
+            await query.answer("Трек не найден. Скачайте его заново.", show_alert=True)
+            return
+    else:
+        await query.answer("Не удалось найти трек в этом сообщении.", show_alert=True)
+        return
+    added = add_to_playlist(db, query.from_user.id, track_id)
+    hint = f" Откройте его в @{bot_username} кнопкой «{PLAYLIST}»." if webapp_url else ""
+    await query.answer(("Добавлено в плейлист." if added else "Этот трек уже в плейлисте.") + hint)
 
 
 @router.callback_query(F.data == "inline_wait")
@@ -834,6 +869,7 @@ async def deliver_inline(chosen: ChosenInlineResult, bot):
                     record_request("inline", False)
                     return
                 file_id = sent.audio.file_id
+                track_id = save_track(db, sent.audio)
                 try:
                     await bot.delete_message(user_id, sent.message_id)
                 except TelegramAPIError:
@@ -852,7 +888,8 @@ async def deliver_inline(chosen: ChosenInlineResult, bot):
         db.execute("INSERT OR REPLACE INTO audio_cache VALUES (?, ?)", (url, file_id))
     try:
         await bot.edit_message_media(inline_message_id=message_id,
-                                     media=InputMediaAudio(media=file_id, caption=SIGNATURE))
+                                     media=InputMediaAudio(media=file_id, caption=SIGNATURE),
+                                     reply_markup=playlist_markup(track_id))
     except TelegramAPIError:
         await fail("Трек скачан, но Telegram не дал заменить сообщение. Выберите его ещё раз.")
         record_request("inline", False)
@@ -886,11 +923,20 @@ async def main():
     with sqlite3.connect(data / "settings.sqlite3") as db:
         db.execute("CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL)")
         init_statistics(db)
+        init_playlists(db)
         db.execute("CREATE TABLE IF NOT EXISTS audio_cache (url TEXT PRIMARY KEY, file_id TEXT NOT NULL)")
         async with Bot(token, session=EnvironmentSession()) as bot:
             me = await bot.me()
             if me.username:
                 set_signature(me.username)
+            server = PlaylistServer(bot, token, db, data)
+            await server.start(int(os.getenv("WEBAPP_PORT", "8080")))
+            if webapp_url:
+                try:
+                    await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+                        text="Плейлист", web_app=WebAppInfo(url=webapp_url)))
+                except TelegramAPIError as error:
+                    logging.warning("Menu button not set: %s", error)
             dispatcher = Dispatcher()
             dispatcher.include_router(router)
             await dispatcher.start_polling(
