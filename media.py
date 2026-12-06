@@ -363,21 +363,38 @@ async def fetch(url, source, directory, action):
 
 
 async def vk_music(url, directory):
-    # The VK audio extractor supports public wall posts. For a direct
-    # music page, look for a separately available recording by its metadata.
-    files = await download_ytdlp(url, directory, audio=True, playlist=True)
-    if files:
-        return files
+    return await download_ytdlp(url, directory, audio=True, playlist=True)
+
+
+async def published_music_title(url, source):
+    if source == "yandex":
+        path = urlsplit(url).path
+        if not re.fullmatch(r"/(?:album/\d+/)?track/\d+/?", path):
+            return None
+        try:
+            async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=7)) as session:
+                async with session.post("https://ymload.ru/api/landing/preview",
+                                        json={"url": f"https://music.yandex.ru{path}"}) as response:
+                    response.raise_for_status()
+                    data = await response.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("kind") != "track":
+            return None
+        title, artist = data.get("title"), data.get("artist")
+        if isinstance(title, str) and title.strip() and isinstance(artist, str) and artist.strip():
+            first_artist = artist.split(",", 1)[0].strip()
+            return f"{first_artist} {title.strip()}"[:140]
+        return None
+
     try:
         async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=15)) as session:
             async with session.get(url, allow_redirects=False) as response:
                 if response.status != 200:
-                    raise MediaError("VK не открыл трек. Пришлите название и исполнителя для поиска MP3.")
+                    return None
                 html = (await response.content.read(256 * 1024)).decode("utf-8", errors="replace")
-    except aiohttp.ClientHttpProxyError as error:
-        raise MediaError("Сервер бота не может открыть VK. Пришлите название и исполнителя для поиска MP3.") from error
-    except (aiohttp.ClientError, TimeoutError) as error:
-        raise MediaError("VK не ответил. Пришлите название и исполнителя для поиска MP3.") from error
+    except (aiohttp.ClientError, TimeoutError):
+        return None
     tags = re.findall(r"<meta\b[^>]+>", html, flags=re.IGNORECASE)
     title = ""
     for tag in tags:
@@ -387,9 +404,8 @@ async def vk_music(url, directory):
                 title = unescape(value.group(2)).strip()
                 break
     if not title or re.search(r"вконтакте|вход|авторизация|vk музыка", title, re.IGNORECASE):
-        raise MediaError("VK не отдал название трека. Пришлите публичный пост с аудио или название песни.")
-    return await download_ytdlp(f"ytsearch1:{title[:200]} official audio", directory, audio=True)
-
+        return None
+    return title[:140]
 
 
 SEARCH_CACHE = {}
@@ -436,8 +452,9 @@ async def lookup_songs(source, query):
     if source == "archive":
         return await search_archive(query)
     engine = "ytsearch" if source == "youtube" else "scsearch"
+    search_query = f"{query} песня music" if source == "youtube" else query
     raw = await run(*ytdlp(), "--flat-playlist", "--dump-single-json",
-                    "--", f"{engine}8:{query}", timeout=13, allow_failure=True)
+                    "--", f"{engine}8:{search_query}", timeout=13, allow_failure=True)
     catalog = json.loads(raw)
     return catalog.get("entries") if isinstance(catalog, dict) else None
 

@@ -22,7 +22,7 @@ from aiogram.types import (
 
 from media import (
     GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
-    find_link, identify, inspect, inspect_gallery, search_song_updates, SEARCH_SOURCES,
+    find_link, identify, inspect, inspect_gallery, published_music_title, search_song_updates, SEARCH_SOURCES,
 )
 
 router = Router()
@@ -238,9 +238,44 @@ async def perform(message, user_id, job, source=None):
             record_request(source, success)
 
 
+async def show_song_choices(message, user_id, text, prompt="Выберите запись для скачивания в MP3."):
+    actions = {}
+    code = register_offer(message, user_id, actions)
+    menu_message = None
+    async for tracks in search_song_updates(text):
+        buttons = []
+        for i, (url, source, title, artist) in enumerate(tracks):
+            actions[str(i)] = (url, source, "audio")
+            name = f"{title} · {artist}" if artist and artist.casefold() not in title.casefold() else title
+            buttons.append([InlineKeyboardButton(
+                text=f"{name[:64]} · {SEARCH_SOURCES[source]}", callback_data=f"media:{code}:{i}",
+            )])
+        markup = keyboard(buttons)
+        if menu_message:
+            await menu_message.edit_reply_markup(reply_markup=markup)
+        else:
+            menu_message = await message.reply(prompt, reply_markup=markup)
+
+
 async def process_link(message, user_id, url, source, action):
     async def job(directory):
-        files, description = await fetch(url, source, directory, action)
+        fallback = action == "audio" and source in {"vk_music", "yandex"}
+        try:
+            files, description = await fetch(url, source, directory, action)
+        except (MediaError, TimeoutError):
+            if not fallback:
+                raise
+            files, description = [], ""
+        if fallback and not files:
+            text = await published_music_title(url, source)
+            if not text:
+                raise MediaError("Площадка не отдала файл или название. Напишите название и исполнителя одним сообщением — поищу MP3.")
+            try:
+                await show_song_choices(message, user_id, text,
+                    f"Ищу эту запись на других площадках — {text}. Выберите версию для скачивания.")
+            except MediaError:
+                raise MediaError(f"Распознал запись — {text}. Доступного варианта для скачивания не нашёл.") from None
+            return False
         if not files and not description:
             if action == "audio":
                 raise MediaError("Не удалось скачать MP3 для этой записи. Попробуйте другую версию.")
@@ -462,22 +497,7 @@ async def incoming(message, bot):
             return
 
         async def search(directory):
-            actions = {}
-            code = register_offer(message, user_id, actions)
-            menu_message = None
-            async for tracks in search_song_updates(text):
-                buttons = []
-                for i, (url, source, title, artist) in enumerate(tracks):
-                    actions[str(i)] = (url, source, "audio")
-                    name = f"{title} · {artist}" if artist and artist.casefold() not in title.casefold() else title
-                    buttons.append([InlineKeyboardButton(
-                        text=f"{name[:64]} · {SEARCH_SOURCES[source]}", callback_data=f"media:{code}:{i}",
-                    )])
-                markup = keyboard(buttons)
-                if menu_message:
-                    await menu_message.edit_reply_markup(reply_markup=markup)
-                else:
-                    menu_message = await message.reply("Выберите запись для скачивания в MP3.", reply_markup=markup)
+            await show_song_choices(message, user_id, text)
         await perform(message, user_id, search, "search")
         return
     url, source = found
