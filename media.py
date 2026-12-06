@@ -28,7 +28,10 @@ SOURCES = {
     "vk": {"vk.com", "vkvideo.ru", "vk.ru"},
     "x": {"x.com", "twitter.com"},
     "reddit": {"reddit.com", "redd.it"},
+    "telegram": {"t.me", "telegram.me"},
 }
+TELEGRAM_POST = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})/(\d+)/?")
+VIDEOS = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
 GALLERIES = {"instagram", "pinterest", "tiktok", "x", "reddit"}
 MUSIC = {"soundcloud", "spotify", "yandex", "vk_music", "archive"}
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
@@ -59,6 +62,11 @@ def find_link(text):
     for match in URL.finditer(text):
         url = match.group().rstrip(".,!?:;)]}")
         source = source_for(url)
+        if source == "telegram":
+            post = TELEGRAM_POST.fullmatch(urlsplit(url).path)
+            if not post:
+                continue
+            return f"https://t.me/{post[1]}/{post[2]}", source
         if source:
             if source == "instagram":
                 post = re.fullmatch(r"/(reels?|p|tv)/([A-Za-z0-9_-]+)/?", urlsplit(url).path)
@@ -195,6 +203,105 @@ async def inspect_gallery(url):
     return f"{summary}\n\nЧто прислать?", available
 
 
+def html_text(fragment):
+    fragment = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.IGNORECASE)
+    fragment = re.sub(r"<img[^>]*\balt=\"([^\"]*)\"[^>]*>", r"\1", fragment)
+    return unescape(re.sub(r"<[^>]+>", "", fragment)).strip()
+
+
+async def telegram_post(url):
+    """Read a public channel post through Telegram's embed page."""
+    try:
+        async with aiohttp.ClientSession(
+            trust_env=True, timeout=aiohttp.ClientTimeout(total=15),
+            headers={"User-Agent": "Mozilla/5.0 (compatible; SaveniBot)"},
+        ) as session:
+            async with session.get(url, params={"embed": "1", "mode": "tme"}) as response:
+                if response.status != 200:
+                    raise MediaError("Telegram не открыл этот пост.")
+                html = (await response.content.read(3 * 1024 * 1024)).decode("utf-8", errors="replace")
+    except (aiohttp.ClientError, TimeoutError):
+        raise MediaError("Telegram сейчас не отвечает. Попробуйте позже.") from None
+    if "tgme_widget_message_error" in html or "js-widget_message" not in html:
+        raise MediaError("Пост не найден. Бот читает только публичные каналы.")
+    match = re.search(r'<div class="tgme_widget_message_text js-message_text[^"]*"[^>]*>(.*?)</div>',
+                      html, re.S)
+    text = html_text(match[1]) if match else ""
+    photos = re.findall(
+        r"tgme_widget_message_photo_wrap[^>]*?background-image:url\('(https://[^']+)'\)", html)
+    videos = re.findall(r'<video[^>]+src="(https://[^"]+)"', html)
+    return text, list(dict.fromkeys(photos)), list(dict.fromkeys(videos))
+
+
+async def download_urls(items, directory):
+    files = []
+    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=120)) as session:
+        for index, (link, extension) in enumerate(items[:MAX_ITEMS], start=1):
+            target = directory / f"{index:02d}{extension}"
+            try:
+                async with session.get(link) as response:
+                    if response.status != 200:
+                        continue
+                    size = 0
+                    with target.open("wb") as handle:
+                        async for chunk in response.content.iter_chunked(256 * 1024):
+                            size += len(chunk)
+                            if size > MAX_UPLOAD:
+                                break
+                            handle.write(chunk)
+            except (aiohttp.ClientError, TimeoutError):
+                target.unlink(missing_ok=True)
+                continue
+            if 0 < size <= MAX_UPLOAD:
+                files.append(target)
+            else:
+                target.unlink(missing_ok=True)
+    return files
+
+
+async def inspect_telegram(url):
+    text, photos, videos = await telegram_post(url)
+    if not (text or photos or videos):
+        raise MediaError("В этом посте нет текста или вложений, которые можно скачать.")
+    parts = [part for part, present in (
+        (f"{len(videos)} видео", videos), (f"{len(photos)} фото", photos), ("есть текст", text),
+    ) if present]
+    available = {action for action, present in (
+        ("video", videos), ("photos", photos), ("text", text), ("audio", videos), ("recognize", videos),
+    ) if present}
+    if len(photos) + len(videos) + bool(text) > 1:
+        available.add("all")
+    return f"Пост Telegram · {', '.join(parts)}\n\nЧто прислать?", available
+
+
+async def fetch_telegram(url, directory, action):
+    text, photos, videos = await telegram_post(url)
+    if action == "text":
+        if not text:
+            raise MediaError("В этом посте нет текста.")
+        return [], text
+    wanted = []
+    if action not in {"video", "audio", "recognize"}:
+        wanted += [(link, ".jpg") for link in photos]
+    if action != "photos":
+        wanted += [(link, ".mp4") for link in videos]
+    files = await download_urls(wanted, directory)
+    clips = [path for path in files if path.suffix == ".mp4"]
+    if action == "recognize":
+        return clips[:1], ""
+    if action == "audio":
+        audio = []
+        for index, path in enumerate(clips):
+            try:
+                audio.append(await extract_audio(path, directory / f"audio-{index + 1}.mp3"))
+            except MediaError:
+                continue
+        return audio, ""
+    if not files and videos and action != "photos":
+        raise MediaError("Видео из этого поста больше 50 МБ или Telegram не отдал его без входа.")
+    return files, text if action in {"all", "media"} else ""
+
+
 async def inspect(url, source):
     if source != "spotify":
         item = await ytdlp_metadata(url)
@@ -319,9 +426,11 @@ async def fetch(url, source, directory, action):
         return await download_yandex_cover(url, directory), ""
     if source == "yandex" and (token := os.getenv("YANDEX_MUSIC_TOKEN")):
         return await download_yandex(url, directory, token), ""
+    if source == "telegram":
+        return await fetch_telegram(url, directory, action)
     if source in GALLERIES:
-        items, description = await gallery_info(url) if action in {"text", "all"} else ([], "")
-        if not description and (action == "text" or action == "all" and source == "instagram"):
+        items, description = await gallery_info(url) if action in {"text", "all", "media"} else ([], "")
+        if not description and (action == "text" or action in {"all", "media"} and source == "instagram"):
             description = (await ytdlp_metadata(url)).get("description") or ""
         if action == "text":
             if not description:
@@ -343,7 +452,9 @@ async def fetch(url, source, directory, action):
             return photos, ""
         if action == "video":
             return videos, ""
-        audio = [path for path in files if path.suffix.lower() in {".mp3", ".m4a"}]
+        if action == "media":
+            return [path for path in files if path in photos or path in videos], description
+        audio =[path for path in files if path.suffix.lower() in {".mp3", ".m4a"}]
         if action == "recognize":
             return (audio or videos)[:1], ""
         if action in {"audio", "all"}:

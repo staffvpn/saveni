@@ -16,13 +16,14 @@ from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
-    ReplyKeyboardMarkup,
+    FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo,
+    KeyboardButton, ReplyKeyboardMarkup,
 )
 
 from media import (
     GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
-    find_link, identify, inspect, inspect_gallery, published_music_title, search_song_updates, SEARCH_SOURCES,
+    find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
+    search_song_updates, SEARCH_SOURCES,
 )
 
 router = Router()
@@ -36,13 +37,17 @@ db = None
 
 HELP = "Как пользоваться"
 ADMIN = "Админка"
-SIGNATURE = (
-    "⚡️ Скачано через @savenibot\n"
-    "🎬 Видео, музыка и фото с любых сайтов — бесплатно"
-)
+SIGNATURE = "Скачано через @savenibot\nhttps://t.me/savenibot"
+PHOTO_LIMIT = 10 * 1024 * 1024
+ALBUM_PHOTOS = {".jpg", ".jpeg", ".png"}
+
+
+def set_signature(username):
+    global SIGNATURE
+    SIGNATURE = f"Скачано через @{username}\nhttps://t.me/{username}"
 
 MENU = {
-    "video": [("360p", "360"), ("720p", "720"), ("1080p", "1080"), ("MP3", "audio")],
+    "video": [("Видео 360p", "360"), ("Видео 720p", "720"), ("Видео 1080p", "1080"), ("Звук MP3", "audio")],
     "music": [("Прислать MP3", "audio")],
     "vk_wall": [("Видео", "video"), ("Музыка MP3", "audio")],
 }
@@ -82,6 +87,36 @@ def channels():
     return db.execute("SELECT id, title, url FROM channels ORDER BY title").fetchall()
 
 
+def setting(key, default=None):
+    row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(key, value):
+    with db:
+        if value is None:
+            db.execute("DELETE FROM settings WHERE key = ?", (key,))
+        else:
+            db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, str(value)))
+
+
+def required_count(total):
+    """How many of the listed channels a user must follow; None in settings means all."""
+    value = setting("required")
+    if value is None or not value.isdigit():
+        return total
+    return min(int(value), total)
+
+
+def required_label(total):
+    need = required_count(total)
+    if not total or need == 0:
+        return "подписка не нужна, бот открыт для всех"
+    if need == total:
+        return f"на все каналы ({total})"
+    return f"на любые {need} из {total}"
+
+
 def is_member(member):
     return member.status not in {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED} and (
         member.status != ChatMemberStatus.RESTRICTED or member.is_member
@@ -97,6 +132,10 @@ def init_statistics(connection):
         );
         CREATE TABLE IF NOT EXISTS group_activity (
             chat_id INTEGER PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS daily_requests (
             day TEXT NOT NULL,
@@ -138,6 +177,11 @@ async def show_statistics(message):
         SELECT source, SUM(count), SUM(CASE WHEN success THEN count ELSE 0 END)
         FROM daily_requests GROUP BY source ORDER BY SUM(count) DESC, source
     """).fetchall()
+    period_today, period_week = db.execute("""
+        SELECT COALESCE(SUM(CASE WHEN day = date('now') THEN count END), 0),
+               COALESCE(SUM(CASE WHEN day >= date('now', '-6 days') THEN count END), 0)
+        FROM daily_requests
+    """).fetchone()
     requests = sum(row[1] for row in rows)
     successful = sum(row[2] for row in rows)
     names = {
@@ -145,6 +189,7 @@ async def show_statistics(message):
         "spotify": "Spotify", "yandex": "Яндекс Музыка", "pinterest": "Pinterest",
         "tiktok": "TikTok", "vk": "VK", "x": "X / Twitter", "reddit": "Reddit",
         "search": "Поиск по названию", "recognition": "Распознавание по файлу",
+        "telegram": "Telegram-посты",
     }
     details = "\n".join(f"• {names.get(source, source)} — {passed} из {count} успешно"
                         for source, count, passed in rows)
@@ -154,7 +199,9 @@ async def show_statistics(message):
         f"Активны за 24 часа — {today}\n"
         f"Активны за 7 дней — {week}\n"
         f"Группы с запросами — {groups}\n\n"
-        f"Завершённые запросы — {requests}\n"
+        f"Запросы сегодня — {period_today}\n"
+        f"Запросы за 7 дней — {period_week}\n"
+        f"Запросы за всё время — {requests}\n"
         f"Успешные — {successful}\n"
         f"Без результата или с ошибкой — {requests - successful}"
     )
@@ -170,25 +217,43 @@ async def authorize(message, bot, user_id, notify=True):
     if user_id in admin_ids:
         return True
     required_channels = channels()
-    if not required_channels:
-        if notify:
-            await message.reply("Доступ пока закрыт. Администратор настраивает обязательные каналы.")
-        return False
+    need = required_count(len(required_channels))
+    if need == 0:
+        return True
     missing = []
+    subscribed = 0
+    failed = False
     for channel_id, title, url in required_channels:
         try:
             member = await bot.get_chat_member(channel_id, user_id)
         except TelegramAPIError:
-            if notify:
-                await message.reply("Сейчас не удаётся проверить подписку. Попробуйте позже.")
-            return False
-        if not is_member(member):
+            failed = True
             missing.append([InlineKeyboardButton(text=title, url=url)])
-    if missing and notify:
-        missing.append([InlineKeyboardButton(text="Проверить подписку", callback_data="subscription")])
-        await message.reply("Подпишитесь на каналы, чтобы пользоваться СЕЙВНИ.",
-                            reply_markup=keyboard(missing))
-    return not missing
+            continue
+        if is_member(member):
+            subscribed += 1
+            if subscribed >= need:
+                return True
+        else:
+            missing.append([InlineKeyboardButton(text=title, url=url)])
+    if not notify:
+        return False
+    if failed and not missing:
+        await message.reply("Сейчас не удаётся проверить подписку. Попробуйте позже.")
+        return False
+    left = need - subscribed
+    if need == len(required_channels):
+        text = "Подпишитесь на каналы, чтобы пользоваться ботом."
+    else:
+        text = f"Чтобы пользоваться ботом, подпишитесь ещё на {left} из этих каналов."
+    missing.append([InlineKeyboardButton(text="Проверить подписку", callback_data="subscription")])
+    await message.reply(text, reply_markup=keyboard(missing))
+    return False
+
+
+def album_ready(path):
+    suffix = path.suffix.lower()
+    return suffix == ".mp4" or suffix in ALBUM_PHOTOS and path.stat().st_size <= PHOTO_LIMIT
 
 
 async def send_file(message, path):
@@ -196,13 +261,46 @@ async def send_file(message, path):
         return
     upload = FSInputFile(path)
     suffix = path.suffix.lower()
-    if suffix == ".mp3":
-        await message.reply_audio(upload, caption=SIGNATURE)
-    elif suffix == ".mp4":
-        await message.reply_video(upload, caption=SIGNATURE, supports_streaming=True)
-    else:
-        await message.reply_document(upload, caption=SIGNATURE)
+    try:
+        if suffix == ".mp3":
+            await message.reply_audio(upload, caption=SIGNATURE)
+        elif suffix == ".mp4":
+            await message.reply_video(upload, caption=SIGNATURE, supports_streaming=True)
+        elif suffix in ALBUM_PHOTOS and path.stat().st_size <= PHOTO_LIMIT:
+            await message.reply_photo(upload, caption=SIGNATURE)
+        else:
+            await message.reply_document(upload, caption=SIGNATURE)
+    except TelegramAPIError:
+        if suffix in ALBUM_PHOTOS:
+            await message.reply_document(FSInputFile(path), caption=SIGNATURE)
+        else:
+            raise
 
+
+async def send_files(message, files):
+    """Carousels go out as Telegram albums of up to 10 items, the rest one by one."""
+    visual = [path for path in files if album_ready(path)]
+    rest = [path for path in files if path not in visual]
+    for start in range(0, len(visual), 10):
+        chunk = visual[start:start + 10]
+        if len(chunk) == 1:
+            await send_file(message, chunk[0])
+            continue
+        media = []
+        for index, path in enumerate(chunk):
+            caption = SIGNATURE if index == 0 else None
+            if path.suffix.lower() == ".mp4":
+                media.append(InputMediaVideo(media=FSInputFile(path), caption=caption,
+                                             supports_streaming=True))
+            else:
+                media.append(InputMediaPhoto(media=FSInputFile(path), caption=caption))
+        try:
+            await message.reply_media_group(media)
+        except TelegramAPIError:
+            for path in chunk:
+                await send_file(message, path)
+    for path in rest:
+        await send_file(message, path)
 
 
 async def send_track_result(message, sample, directory):
@@ -279,14 +377,24 @@ async def process_link(message, user_id, url, source, action):
         if not files and not description:
             if action == "audio":
                 raise MediaError("Не удалось скачать MP3 для этой записи. Попробуйте другую версию.")
+            if action.isdecimal() or action == "all":
+                raise MediaError("Видео не скачалось. Если ролик длинный, файл может быть больше 50 МБ — "
+                                 "выберите качество ниже или скачайте звук.")
             raise MediaError("Не удалось получить файл выбранного типа из этой публикации.")
         if action == "recognize":
             return await send_track_result(message, files[0], directory)
-        for path in files:
-            await send_file(message, path)
+        await send_files(message, files)
         for offset in range(0, len(description), 3500):
             await message.reply(f"{description[offset:offset + 3500]}\n\n{SIGNATURE}")
     await perform(message, user_id, job, "vk" if source.startswith("vk") else source)
+
+
+def group_action(source):
+    if source in MUSIC:
+        return "audio"
+    if source in GALLERIES or source == "telegram":
+        return "media"
+    return "all"
 
 
 @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
@@ -295,18 +403,15 @@ async def start(message, bot):
     admin_input.pop(message.from_user.id, None)
     if await authorize(message, bot, message.from_user.id):
         await message.answer(
-            "👋 Пришлите ссылку — я скачаю:\n\n"
-            "▶️ YouTube — видео, MP3, описание и обложка\n"
-            "📸 Instagram — фото, видео, Reels, карусели, текст и звук\n"
-            "🎵 Музыка — напишите название песни, и я поищу MP3\n"
-            "🔎 Что за песня? Пришлите голосовое, кружок или видео\n"
-            "☁️ SoundCloud — треки и плейлисты\n"
-            "🟢 Spotify — треки, альбомы и плейлисты через поиск записей\n"
-            "🟡 Яндекс Музыка — треки и альбомы\n"
-            "📌 Pinterest — оригинальные картинки и видео\n"
-            "📱 TikTok — видео и фото-карусели со звуком, если он доступен\n"
-            "🎞 VK Видео, VK Музыка, X/Twitter и Reddit\n\n"
-            "👥 Добавьте меня в группу — буду скачивать ролики по ссылкам прямо в чат.",
+            "Пришлите ссылку — я скачаю:\n\n"
+            "YouTube — видео в нужном качестве, MP3, описание и обложка\n"
+            "Instagram — Reels, видео, фото и карусели альбомом, текст и звук\n"
+            "Telegram — посты публичных каналов: текст, фото и видео\n"
+            "TikTok, Pinterest, VK, X/Twitter, Reddit\n"
+            "SoundCloud, Яндекс Музыка, Spotify — треки и альбомы\n\n"
+            "Напишите название песни — найду MP3.\n"
+            "Пришлите голосовое, кружок или видео — узнаю, что за песня.\n\n"
+            "Добавьте меня в группу — буду скачивать по ссылкам прямо в чат.",
             reply_markup=main_keyboard(message.from_user.id),
         )
 
@@ -326,8 +431,24 @@ async def show_admin(message):
     rows = [[("Добавить канал", "add"), ("Статистика", "stats")]]
     if required:
         rows.append([("Удалить канал", "remove"), ("Опубликовать пост", "post")])
+        rows.append([("Сколько подписок нужно", "need")])
     summary = "\n".join(f"• {title}" for _, title, _ in required) or "Каналы пока не добавлены."
-    await message.answer(f"Обязательные каналы\n{summary}", reply_markup=admin_keyboard(rows))
+    await message.answer(
+        f"Обязательные каналы\n{summary}\n\nНужна подписка: {required_label(len(required))}",
+        reply_markup=admin_keyboard(rows),
+    )
+
+
+async def show_required_choice(message):
+    total = len(channels())
+    options = [(str(number), f"need_set:{number}") for number in range(0, total)]
+    options.append((f"Все ({total})", "need_set:all"))
+    rows = [options[i:i + 4] for i in range(0, len(options), 4)]
+    await message.answer(
+        f"На сколько каналов из {total} должен быть подписан человек?\n"
+        f"Сейчас: {required_label(total)}.\n0 — бот открыт для всех.",
+        reply_markup=admin_keyboard(rows + [[("Отмена", "home")]]),
+    )
 
 
 @router.message(Command("admin"), F.chat.type == ChatType.PRIVATE, F.from_user.id.in_(admin_ids))
@@ -352,6 +473,12 @@ async def manage_channels(query):
     if action == "stats":
         await show_statistics(message)
     elif action == "home":
+        await show_admin(message)
+    elif action == "need":
+        await show_required_choice(message)
+    elif action == "need_set" and (identifier == "all" or identifier.isdigit()):
+        set_setting("required", None if identifier == "all" else int(identifier))
+        await message.answer(f"Готово. Нужна подписка: {required_label(len(channels()))}.")
         await show_admin(message)
     elif action == "add":
         admin_input[user_id] = ("add", None)
@@ -502,30 +629,33 @@ async def incoming(message, bot):
         return
     url, source = found
     if not private:
-        await process_link(message, user_id, url, source, "audio" if source in MUSIC else "all")
+        await process_link(message, user_id, url, source, group_action(source))
         return
     async def show_offer(directory):
-        if source in GALLERIES:
-            prompt, available = await inspect_gallery(url)
+        if source in GALLERIES or source == "telegram":
+            if source == "telegram":
+                prompt, available = await inspect_telegram(url)
+            else:
+                prompt, available = await inspect_gallery(url)
             choices = [(label, action) for label, action in (
-                ("🎬 Видео", "video"), ("📷 Фото", "photos"), ("📝 Текст", "text"),
-                ("🎵 Звук", "audio"), ("🔎 Что за песня?", "recognize"),
+                ("Видео", "video"), ("Фото", "photos"), ("Текст", "text"),
+                ("Звук MP3", "audio"), ("Что за песня?", "recognize"),
             ) if action in available]
         else:
             prompt = await inspect(url, source)
             menu = "music" if source in MUSIC else "vk_wall" if source == "vk_wall" else "video"
             choices = list(MENU[menu])
             if source == "youtube":
-                choices.extend([("📝 Текст", "text"), ("🖼 Обложка", "thumbnail")])
+                choices.extend([("Текст", "text"), ("Обложка", "thumbnail")])
             elif source == "yandex" and "/track/" in url:
-                choices.append(("🖼 Обложка", "thumbnail"))
+                choices.append(("Обложка", "thumbnail"))
             available = {action for _, action in choices}
         code = register_offer(message, user_id, {action: (url, source, action) for action in available})
         buttons = [InlineKeyboardButton(text=label, callback_data=f"media:{code}:{action}")
                    for label, action in choices]
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         if "all" in available:
-            rows.append([InlineKeyboardButton(text="📦 Всё сразу", callback_data=f"media:{code}:all")])
+            rows.append([InlineKeyboardButton(text="Всё сразу", callback_data=f"media:{code}:all")])
         await message.reply(prompt, reply_markup=keyboard(rows))
     await perform(message, user_id, show_offer)
 
@@ -557,6 +687,9 @@ async def main():
         db.execute("CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL)")
         init_statistics(db)
         async with Bot(token, session=EnvironmentSession()) as bot:
+            me = await bot.me()
+            if me.username:
+                set_signature(me.username)
             dispatcher = Dispatcher()
             dispatcher.include_router(router)
             await dispatcher.start_polling(
