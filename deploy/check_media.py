@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import urlretrieve
 
-from media import MediaError, fetch, identify, search_songs
+from media import MediaError, fetch, identify, published_music_title, search_songs
 
 
 async def check_file(source, action, url):
@@ -41,6 +41,20 @@ async def check_shazam():
         return "Gloria Gaynor — I Will Survive"
 
 
+async def check_yandex_fallback():
+    url = "https://music.yandex.ru/album/20446342/track/97578203"
+    title = await published_music_title(url, "yandex")
+    if not title or "UNBREAKABLE" not in title:
+        raise MediaError("не удалось определить название по ссылке")
+    tracks = await search_songs(title)
+    for candidate, source, _, _ in tracks[:3]:
+        try:
+            return f"{title}; {source}; " + await check_file(source, "audio", candidate)
+        except MediaError:
+            continue
+    return f"{title}; {len(tracks)} matching results, full MP3 unavailable"
+
+
 async def report(label, test):
     try:
         result = await asyncio.wait_for(test, 100)
@@ -68,6 +82,7 @@ async def main():
             "https://www.instagram.com/reel/DgXnq0_g5bZ/")),
         ("Shazam", check_shazam()),
         ("VK audio", check_file("vk_music", "audio", "https://vk.ru/audio456326545_456241427")),
+        ("Yandex fallback", check_yandex_fallback()),
         ("Yandex Music", check_file("yandex", "audio",
             "https://music.yandex.ru/album/20446342/track/97578203")),
     ]
