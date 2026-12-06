@@ -4,7 +4,7 @@ on:
     inputs:
       phase:
         type: choice
-        options: [prepare, update, verify, deliver, activate]
+        options: [prepare, update, verify, yandex, deliver, activate]
         required: true
       host:
         description: VPS IPv4 address for prepare
@@ -39,7 +39,7 @@ jobs:
           retention-days: 1
 
   deploy:
-    if: inputs.phase == 'prepare' || inputs.phase == 'update' || inputs.phase == 'verify'
+    if: inputs.phase == 'prepare' || inputs.phase == 'update' || inputs.phase == 'verify' || inputs.phase == 'yandex'
     runs-on: ubuntu-latest
     timeout-minutes: 18
     permissions:
@@ -99,6 +99,65 @@ jobs:
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts"
             -o ConnectTimeout=10 "root@$VPS_HOST")
           "${ssh_cmd[@]}" 'id -un && hostname'
+          if [[ "$PHASE" == yandex ]]; then
+            "${ssh_cmd[@]}" 'umask 077; install -d -m 700 /var/lib/saveni-migration; cat > /var/lib/saveni-migration/yandex-token' < "$dir/yandex-token"
+            "${ssh_cmd[@]}" bash -s <<'REMOTE'
+          set -euo pipefail
+          trap 'rm -f /var/lib/saveni-migration/yandex-token' EXIT
+          cd /opt/saveni
+          .venv/bin/python -u - <<'CHECK'
+          import asyncio
+          import os
+          import re
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+
+          from media import MediaError, download_yandex
+
+          token = Path("/var/lib/saveni-migration/yandex-token").read_text().strip()
+          if not re.fullmatch(r"[a-zA-Z0-9._~-]+", token):
+              raise SystemExit("Некорректный формат OAuth-токена")
+          request = Request("https://api.music.yandex.net/tracks/97578203",
+                            headers={"Authorization": f"OAuth {token}"})
+          try:
+              with urlopen(request, timeout=12) as response:
+                  print(f"Yandex metadata HTTP {response.status}")
+          except HTTPError as error:
+              raise SystemExit(f"Yandex metadata HTTP {error.code}") from None
+          except (URLError, TimeoutError):
+              raise SystemExit("Yandex metadata network error") from None
+
+          async def probe():
+              with TemporaryDirectory() as work:
+                  files = await download_yandex(
+                      "https://music.yandex.ru/album/20446342/track/97578203",
+                      Path(work), token,
+                  )
+                  print(f"Yandex MP3 verified: {files[0].stat().st_size} bytes")
+
+          try:
+              asyncio.run(probe())
+          except MediaError as error:
+              raise SystemExit(str(error)) from None
+
+          config = Path("/etc/saveni/bot.env")
+          lines = [line for line in config.read_text().splitlines()
+                   if not line.startswith("YANDEX_MUSIC_TOKEN=")]
+          with TemporaryDirectory(dir=config.parent) as work:
+              replacement = Path(work) / "bot.env"
+              replacement.write_text("\n".join([*lines, f"YANDEX_MUSIC_TOKEN={token}"]) + "\n")
+              replacement.chmod(0o600)
+              os.replace(replacement, config)
+          CHECK
+          systemctl restart saveni
+          sleep 6
+          systemctl is-active --quiet saveni
+          journalctl -u saveni --since '12 seconds ago' --no-pager -o cat | grep 'Run polling for bot @savenibot'
+          REMOTE
+            exit 0
+          fi
           if [[ "$PHASE" == update ]]; then
             "${ssh_cmd[@]}" bash -s -- "$GITHUB_SHA" <<'REMOTE'
           set -euo pipefail
