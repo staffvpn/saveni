@@ -16,7 +16,7 @@ from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo,
+    ChatMemberUpdated, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo,
     KeyboardButton, ReplyKeyboardMarkup,
 )
 
@@ -37,6 +37,7 @@ db = None
 
 HELP = "Как пользоваться"
 ADMIN = "Админка"
+ADD_GROUP = "Добавить бота в группу"
 SIGNATURE = "Скачано через @savenibot\nhttps://t.me/savenibot"
 PHOTO_LIMIT = 10 * 1024 * 1024
 ALBUM_PHOTOS = {".jpg", ".jpeg", ".png"}
@@ -61,7 +62,10 @@ def main_keyboard(user_id):
     buttons = [KeyboardButton(text=HELP)]
     if user_id in admin_ids:
         buttons.append(KeyboardButton(text=ADMIN))
-    return ReplyKeyboardMarkup(keyboard=[buttons], resize_keyboard=True, is_persistent=True)
+    return ReplyKeyboardMarkup(
+        keyboard=[buttons, [KeyboardButton(text=ADD_GROUP)]],
+        resize_keyboard=True, is_persistent=True,
+    )
 
 
 def admin_keyboard(rows):
@@ -137,6 +141,18 @@ def init_statistics(connection):
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS bot_chats (
+            chat_id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            username TEXT,
+            active INTEGER NOT NULL,
+            observed INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS file_counter (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            sent INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO file_counter (id) VALUES (1);
         CREATE TABLE IF NOT EXISTS daily_requests (
             day TEXT NOT NULL,
             source TEXT NOT NULL,
@@ -153,8 +169,33 @@ def record_activity(chat, user_id):
             INSERT INTO user_activity VALUES (?, ?)
             ON CONFLICT(user_id) DO UPDATE SET last_seen = MAX(last_seen, excluded.last_seen)
         """, (user_id, int(time.time())))
-        if chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
-            db.execute("INSERT OR IGNORE INTO group_activity VALUES (?)", (chat.id,))
+    if chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
+        save_chat(chat, True, int(time.time()))
+
+
+def save_chat(chat, present, observed):
+    with db:
+        db.execute("""
+            INSERT INTO bot_chats VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title,
+                username = excluded.username, active = excluded.active, observed = excluded.observed
+            WHERE bot_chats.observed <= excluded.observed
+        """, (chat.id, chat.title or str(chat.id), chat.username, present, observed))
+
+
+async def recover_known_groups(bot):
+    legacy = db.execute("""
+        SELECT chat_id FROM group_activity
+        WHERE chat_id NOT IN (SELECT chat_id FROM bot_chats)
+    """).fetchall()
+    for chat_id, in legacy:
+        observed = int(time.time())
+        try:
+            member = await bot.get_chat_member(chat_id, bot.id, request_timeout=5)
+            chat = await bot.get_chat(chat_id, request_timeout=5)
+        except TelegramAPIError:
+            continue
+        save_chat(chat, is_member(member), observed)
 
 
 def record_request(source, success):
@@ -165,51 +206,37 @@ def record_request(source, success):
         """, (source, success))
 
 
-async def show_statistics(message):
-    now = int(time.time())
-    total, today, week = db.execute("""
-        SELECT COUNT(*), COUNT(CASE WHEN last_seen >= ? THEN 1 END),
-               COUNT(CASE WHEN last_seen >= ? THEN 1 END)
-        FROM user_activity
-    """, (now - 86400, now - 7 * 86400)).fetchone()
-    groups, = db.execute("SELECT COUNT(*) FROM group_activity").fetchone()
-    rows = db.execute("""
-        SELECT source, SUM(count), SUM(CASE WHEN success THEN count ELSE 0 END)
-        FROM daily_requests GROUP BY source ORDER BY SUM(count) DESC, source
+async def show_statistics(message, bot, page=0):
+    if page == 0:
+        await recover_known_groups(bot)
+    users, = db.execute("SELECT COUNT(*) FROM user_activity").fetchone()
+    sent, = db.execute("SELECT sent FROM file_counter WHERE id = 1").fetchone()
+    chats = db.execute("""
+        SELECT chat_id, title, username FROM bot_chats WHERE active ORDER BY title COLLATE NOCASE, chat_id
     """).fetchall()
-    period_today, period_week = db.execute("""
-        SELECT COALESCE(SUM(CASE WHEN day = date('now') THEN count END), 0),
-               COALESCE(SUM(CASE WHEN day >= date('now', '-6 days') THEN count END), 0)
-        FROM daily_requests
-    """).fetchone()
-    requests = sum(row[1] for row in rows)
-    successful = sum(row[2] for row in rows)
-    names = {
-        "youtube": "YouTube", "instagram": "Instagram", "soundcloud": "SoundCloud",
-        "spotify": "Spotify", "yandex": "Яндекс Музыка", "pinterest": "Pinterest",
-        "tiktok": "TikTok", "vk": "VK", "x": "X / Twitter", "reddit": "Reddit",
-        "search": "Поиск по названию", "recognition": "Распознавание по файлу",
-        "telegram": "Telegram-посты",
-    }
-    details = "\n".join(f"• {names.get(source, source)} — {passed} из {count} успешно"
-                        for source, count, passed in rows)
-    text = (
-        f"Статистика СЕЙВНИ\n\n"
-        f"Пользователи — {total}\n"
-        f"Активны за 24 часа — {today}\n"
-        f"Активны за 7 дней — {week}\n"
-        f"Группы с запросами — {groups}\n\n"
-        f"Запросы сегодня — {period_today}\n"
-        f"Запросы за 7 дней — {period_week}\n"
-        f"Запросы за всё время — {requests}\n"
-        f"Успешные — {successful}\n"
-        f"Без результата или с ошибкой — {requests - successful}"
-    )
-    if details:
-        text += f"\n\nПо источникам\n{details}"
-    await message.answer(text, reply_markup=admin_keyboard([
-        [("Обновить", "stats"), ("В админку", "home")],
-    ]))
+
+    page_size = 10
+    last_page = max(0, (len(chats) - 1) // page_size)
+    page = min(page, last_page)
+    lines = ["Статистика СЕЙВНИ", "",
+             f"👤 Пользователи — {users}", f"📥 Отправлено файлов — {sent}",
+             f"💬 Чаты с ботом — {len(chats)}"]
+    if chats:
+        lines.append("")
+        for chat_id, title, username in chats[page * page_size:(page + 1) * page_size]:
+            label = f"@{username}" if username else str(chat_id)
+            title = " ".join(title.split())[:100]
+            lines.append(f"• {title} ({label})")
+    rows = []
+    if last_page:
+        navigation = []
+        if page:
+            navigation.append(("← Назад", f"stats:{page - 1}"))
+        if page < last_page:
+            navigation.append(("Дальше →", f"stats:{page + 1}"))
+        rows.append(navigation)
+    rows.append([("Обновить", "stats"), ("В админку", "home")])
+    await message.answer("\n".join(lines), reply_markup=admin_keyboard(rows))
 
 
 async def authorize(message, bot, user_id, notify=True):
@@ -256,6 +283,11 @@ def album_ready(path):
     return suffix == ".mp4" or suffix in ALBUM_PHOTOS and path.stat().st_size <= PHOTO_LIMIT
 
 
+def count_files(amount):
+    with db:
+        db.execute("UPDATE file_counter SET sent = sent + ? WHERE id = 1", (amount,))
+
+
 async def send_file(message, path):
     if path.stat().st_size > MAX_UPLOAD:
         return
@@ -275,6 +307,7 @@ async def send_file(message, path):
             await message.reply_document(FSInputFile(path), caption=SIGNATURE)
         else:
             raise
+    count_files(1)
 
 
 async def send_files(message, files):
@@ -299,6 +332,8 @@ async def send_files(message, files):
         except TelegramAPIError:
             for path in chunk:
                 await send_file(message, path)
+        else:
+            count_files(len(chunk))
     for path in rest:
         await send_file(message, path)
 
@@ -397,6 +432,23 @@ def group_action(source):
     return "all"
 
 
+@router.my_chat_member()
+async def track_chat_membership(event: ChatMemberUpdated):
+    if event.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL}:
+        save_chat(event.chat, is_member(event.new_chat_member), int(event.date.timestamp()))
+
+
+@router.message(F.chat.type == ChatType.PRIVATE, F.text == ADD_GROUP)
+async def add_bot_to_group(message, bot):
+    username = (await bot.me()).username
+    await message.answer(
+        "Выберите группу, в которую хотите добавить СЕЙВНИ.",
+        reply_markup=keyboard([[InlineKeyboardButton(
+            text=ADD_GROUP, url=f"https://t.me/{username}?startgroup=true",
+        )]]),
+    )
+
+
 @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
 @router.message(F.chat.type == ChatType.PRIVATE, F.text == HELP)
 async def start(message, bot):
@@ -411,7 +463,7 @@ async def start(message, bot):
             "SoundCloud, Яндекс Музыка, Spotify — треки и альбомы\n\n"
             "Напишите название песни — найду MP3.\n"
             "Пришлите голосовое, кружок или видео — узнаю, что за песня.\n\n"
-            "Добавьте меня в группу — буду скачивать по ссылкам прямо в чат.",
+            "Кнопка «Добавить бота в группу» — под полем сообщения.",
             reply_markup=main_keyboard(message.from_user.id),
         )
 
@@ -459,7 +511,7 @@ async def admin(message):
 
 
 @router.callback_query(F.data.startswith("manage:"))
-async def manage_channels(query):
+async def manage_channels(query, bot):
     if (query.from_user.id not in admin_ids or not query.message
             or query.message.chat.type != ChatType.PRIVATE):
         await query.answer("Доступ закрыт.", show_alert=True)
@@ -471,7 +523,7 @@ async def manage_channels(query):
     message = query.message
     cancel = [("Отмена", "home")]
     if action == "stats":
-        await show_statistics(message)
+        await show_statistics(message, bot, int(identifier) if identifier.isdecimal() else 0)
     elif action == "home":
         await show_admin(message)
     elif action == "need":
