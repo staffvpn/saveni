@@ -475,7 +475,69 @@ async def fetch(url, source, directory, action):
     return files, ""
 
 
+async def download_vk_audio(url, directory, token, user_agent=None):
+    track = re.fullmatch(r"/audio(-?\d+_\d+)(?:_([a-zA-Z0-9]+))?/?", urlsplit(url).path)
+    if not track:
+        raise MediaError("Пришлите прямую ссылку VK на аудиозапись.")
+    track_id, access_key = track.groups()
+    audio_id = f"{track_id}_{access_key}" if access_key else track_id
+    headers = {"User-Agent": user_agent} if user_agent else None
+    try:
+        async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.post(
+                "https://api.vk.com/method/audio.getById",
+                data={"v": "5.199", "audios": audio_id, "access_token": token},
+                headers=headers,
+                allow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+                result = await response.json(content_type=None)
+    except (aiohttp.ClientError, TimeoutError, ValueError) as error:
+        raise MediaError("Не удалось получить аудиозапись через API VK.") from error
+    if not isinstance(result, dict):
+        raise MediaError("VK вернул неожиданный ответ.")
+    if isinstance(result.get("error"), dict):
+        code = result["error"].get("error_code")
+        code = code if isinstance(code, int) else "неизвестен"
+        raise MediaError(f"VK не разрешил получить запись с этим доступом. Код VK: {code}.")
+    tracks = result.get("response")
+    if isinstance(tracks, dict):
+        tracks = tracks.get("items")
+    if not isinstance(tracks, list) or not tracks or not isinstance(tracks[0], dict):
+        raise MediaError("VK не вернул аудиозапись.")
+    item = tracks[0]
+    _, separator, expected_id = track_id.partition("_")
+    if not separator or str(item.get("id")) != expected_id:
+        raise MediaError("VK вернул другую аудиозапись.")
+    stream = item.get("url")
+    parsed = urlsplit(stream) if isinstance(stream, str) else None
+    cdn_domains = {"vkuseraudio.net", "vkuseraudio.ru", "vkuseraudio.com", "userapi.com", "okcdn.ru"}
+    host = parsed.hostname if parsed else None
+    if (not parsed or parsed.scheme != "https" or not host or parsed.username or parsed.password
+            or not any(host == domain or host.endswith("." + domain) for domain in cdn_domains)):
+        raise MediaError("VK не предоставил доступный полный аудиофайл.")
+    try:
+        files = await download_ytdlp(stream, directory, audio=True, timeout=60, explain_failure=True)
+    except TimeoutError as error:
+        raise MediaError("VK не успел отдать полный аудиофайл.") from error
+    ffprobe = ("ffprobe", "-v", "error", "-show_entries", "format=duration",
+               "-of", "default=noprint_wrappers=1:nokey=1")
+    if not files or not isinstance(item.get("duration"), (int, float)):
+        raise MediaError("Не удалось подтвердить, что VK отдал полный трек.")
+    length = await run(*ffprobe, str(files[0]), timeout=10)
+    try:
+        actual = float(length)
+    except ValueError:
+        actual = 0
+    if item["duration"] <= 0 or actual < item["duration"] - 2:
+        raise MediaError("VK отдал только фрагмент записи.")
+    return files
+
+
 async def vk_music(url, directory):
+    token = os.getenv("VK_AUDIO_TOKEN")
+    if token and re.fullmatch(r"/audio-?\d+_\d+(?:_[a-zA-Z0-9]+)?/?", urlsplit(url).path):
+        return await download_vk_audio(url, directory, token, os.getenv("VK_AUDIO_USER_AGENT"))
     return await download_ytdlp(url, directory, audio=True, playlist=True)
 
 
