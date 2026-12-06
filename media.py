@@ -497,7 +497,7 @@ async def fetch(url, source, directory, action):
         return await vk_music(url, directory), ""
     height = int(action) if action.isdecimal() else None
     files = await download_ytdlp(url, directory, audio=action == "audio" or source in MUSIC,
-                                 height=height, playlist=source in MUSIC or source == "vk_wall",
+                                 height=height, playlist=source == "vk_wall" or source in MUSIC and is_collection(url, source),
                                  explain_failure=action == "audio" and source in {"soundcloud", "youtube"})
     if source == "yandex" and not files:
         raise MediaError("Яндекс Музыка не отдала файл без авторизации. Администратору нужно подключить аккаунт Яндекса.")
@@ -822,6 +822,48 @@ async def search_song_updates(query):
     if len(SEARCH_CACHE) >= 256:
         SEARCH_CACHE.pop(next(iter(SEARCH_CACHE)))
     SEARCH_CACHE[normalized] = (time.monotonic() + 300, results)
+
+
+VERSION_WORDS = {"remix", "cover", "live", "karaoke", "караоке", "instrumental", "инструментал",
+                 "минус", "slowed", "sped", "speed", "nightcore", "8d", "reverb", "bass", "boosted",
+                 "acoustic", "кавер", "ремикс", "edit", "mashup", "type", "beat", "лайв"}
+SOURCE_BONUS = {"yandex": 0.3, "vk_music": 0.25, "youtube": 0.1, "soundcloud": 0.0, "archive": -0.3}
+
+
+def match_score(query, title, artist, source):
+    """Higher is closer to the requested recording: same words, no remix/cover tags."""
+    wanted = set(re.findall(r"[^\W_]+", query.casefold()))
+    words = set(re.findall(r"[^\W_]+", f"{title} {artist}".casefold()))
+    if not wanted:
+        return 0
+    score = len(wanted & words) / len(wanted)
+    score -= 0.35 * len((words & VERSION_WORDS) - wanted)
+    score -= 0.02 * max(0, len(words - wanted) - 3)
+    lowered = title.casefold()
+    if source == "youtube":
+        if "audio" in lowered or "- topic" in artist.casefold():
+            score += 0.08
+        if re.search(r"\b(video|клип|lyric|текст)\b", lowered):
+            score -= 0.05
+    return score + SOURCE_BONUS.get(source, 0)
+
+
+async def best_matches(query, limit=3):
+    """The closest recordings for a title, best first."""
+    tracks = await search_songs(query)
+    ranked = sorted(tracks, key=lambda item: match_score(query, item[2], item[3], item[1]), reverse=True)
+    return ranked[:limit]
+
+
+def is_collection(url, source):
+    path = urlsplit(url).path
+    if source == "soundcloud":
+        return "/sets/" in path
+    if source == "yandex":
+        return "/track/" not in path
+    if source == "vk_music":
+        return "playlist" in url or "/album/" in path
+    return source == "archive"
 
 
 async def search_songs(query):

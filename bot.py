@@ -28,7 +28,7 @@ from webapp import (
 )
 from media import (
     audio_cover, GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
-    find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
+    best_matches, find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
     search_song_updates, SEARCH_SOURCES,
 )
 
@@ -429,12 +429,23 @@ async def process_link(message, user_id, url, source, action):
             text = await published_music_title(url, source)
             if not text:
                 raise MediaError("Площадка не отдала файл или название. Напишите название и исполнителя одним сообщением — поищу MP3.")
+            # One closest recording instead of a list: try the best matches in turn.
             try:
-                await show_song_choices(message, user_id, text,
-                    f"Ищу эту запись на других площадках — {text}. Выберите версию для скачивания.")
+                candidates = await best_matches(text)
             except MediaError:
-                raise MediaError(f"Распознал запись — {text}. Доступного варианта для скачивания не нашёл.") from None
-            return False
+                candidates = []
+            for index, (candidate, candidate_source, _, _) in enumerate(candidates):
+                folder = directory / f"match-{index}"
+                folder.mkdir()
+                try:
+                    files, _ = await fetch(candidate, candidate_source, folder, "audio")
+                except (MediaError, TimeoutError):
+                    continue
+                files = [path for path in files if path.suffix.lower() == ".mp3"][:1]
+                if files:
+                    await send_files(message, files)
+                    return True
+            raise MediaError(f"Распознал запись — {text}. Доступной версии для скачивания не нашёл.")
         if not files and not description:
             if action == "audio":
                 raise MediaError("Не удалось скачать MP3 для этой записи. Попробуйте другую версию.")
