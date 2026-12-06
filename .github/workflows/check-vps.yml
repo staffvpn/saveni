@@ -22,4 +22,5 @@ jobs:
           python3 -c 'import ipaddress,os; ipaddress.IPv4Address(os.environ["VPS_HOST"])'
           ssh-keyscan -T 8 -t ed25519 "$VPS_HOST" > "$RUNNER_TEMP/vps-host-key"
           actual=$(ssh-keygen -lf "$RUNNER_TEMP/vps-host-key" -E sha256 | awk 'NR == 1 {print $2}')
+          echo "Host key: $actual"
           test -n "$actual" && test "$actual" = "$VPS_FINGERPRINT"

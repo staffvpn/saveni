@@ -95,9 +95,16 @@ jobs:
           openssl cms -decrypt -inform DER -in "$dir/transfer" -recip "$dir/transfer.crt" \
             -inkey "$dir/transfer.key" -out "$dir/payload.tar.gz"
           tar -xzf "$dir/payload.tar.gz" -C "$dir"
-          ssh_cmd=(ssh -i "$dir/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes
-            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts"
-            -o ConnectTimeout=10 "root@$VPS_HOST")
+          if [[ -f "$dir/password" ]]; then
+            command -v sshpass >/dev/null || sudo apt-get install -y -qq sshpass >/dev/null
+            ssh_cmd=(sshpass -f "$dir/password" ssh -o PubkeyAuthentication=no
+              -o PreferredAuthentications=password -o StrictHostKeyChecking=yes
+              -o "UserKnownHostsFile=$dir/known_hosts" -o ConnectTimeout=10 "root@$VPS_HOST")
+          else
+            ssh_cmd=(ssh -i "$dir/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes
+              -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts"
+              -o ConnectTimeout=10 "root@$VPS_HOST")
+          fi
           "${ssh_cmd[@]}" 'id -un && hostname'
           if [[ "$PHASE" == admin ]]; then
             admin=$(cat "$dir/admin-id")
@@ -325,9 +332,16 @@ jobs:
             sleep 5
           done
           test -n "$artifact"
-          ssh_cmd=(ssh -i "$dir/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes
-            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts"
-            -o ConnectTimeout=10 "root@$VPS_HOST")
+          if [[ -f "$dir/password" ]]; then
+            command -v sshpass >/dev/null || sudo apt-get install -y -qq sshpass >/dev/null
+            ssh_cmd=(sshpass -f "$dir/password" ssh -o PubkeyAuthentication=no
+              -o PreferredAuthentications=password -o StrictHostKeyChecking=yes
+              -o "UserKnownHostsFile=$dir/known_hosts" -o ConnectTimeout=10 "root@$VPS_HOST")
+          else
+            ssh_cmd=(ssh -i "$dir/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes
+              -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts"
+              -o ConnectTimeout=10 "root@$VPS_HOST")
+          fi
           "${ssh_cmd[@]}" bash -s <<'REMOTE'
           set -euo pipefail
           systemctl enable --now saveni.service
