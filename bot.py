@@ -22,7 +22,7 @@ from aiogram.types import (
 
 from media import (
     GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
-    find_link, identify, inspect, inspect_gallery, search_songs,
+    find_link, identify, inspect, inspect_gallery, search_song_updates, SEARCH_SOURCES,
 )
 
 router = Router()
@@ -215,10 +215,11 @@ async def send_track_result(message, sample, directory):
 
 
 async def perform(message, user_id, job, source=None):
-    if user_id in active or len(active) >= 12:
+    activity = (user_id, source == "search")
+    if activity in active or len(active) >= 12:
         await message.reply("Уже есть активная задача или очередь заполнена. Попробуйте чуть позже.")
         return
-    active.add(user_id)
+    active.add(activity)
     success = False
     try:
         async with slots, asyncio.timeout(420):
@@ -232,7 +233,7 @@ async def perform(message, user_id, job, source=None):
         logging.warning("Media task failed: %s", type(error).__name__)
         await message.reply("Не удалось обработать запрос. Попробуйте другую ссылку или файл.")
     finally:
-        active.discard(user_id)
+        active.discard(activity)
         if source is not None:
             record_request(source, success)
 
@@ -461,17 +462,22 @@ async def incoming(message, bot):
             return
 
         async def search(directory):
-            tracks = await search_songs(text)
-            actions = {str(i): (url, source, "audio") for i, (url, source, _, _) in enumerate(tracks)}
+            actions = {}
             code = register_offer(message, user_id, actions)
-            buttons = []
-            for i, (_, source, title, artist) in enumerate(tracks):
-                name = f"{title} · {artist}" if artist and artist.casefold() not in title.casefold() else title
-                platform = "SoundCloud" if source == "soundcloud" else "YouTube"
-                buttons.append([InlineKeyboardButton(
-                    text=f"{name[:64]} · {platform}", callback_data=f"media:{code}:{i}",
-                )])
-            await message.reply("Выберите запись для скачивания в MP3.", reply_markup=keyboard(buttons))
+            menu_message = None
+            async for tracks in search_song_updates(text):
+                buttons = []
+                for i, (url, source, title, artist) in enumerate(tracks):
+                    actions[str(i)] = (url, source, "audio")
+                    name = f"{title} · {artist}" if artist and artist.casefold() not in title.casefold() else title
+                    buttons.append([InlineKeyboardButton(
+                        text=f"{name[:64]} · {SEARCH_SOURCES[source]}", callback_data=f"media:{code}:{i}",
+                    )])
+                markup = keyboard(buttons)
+                if menu_message:
+                    await menu_message.edit_reply_markup(reply_markup=markup)
+                else:
+                    menu_message = await message.reply("Выберите запись для скачивания в MP3.", reply_markup=markup)
         await perform(message, user_id, search, "search")
         return
     url, source = found

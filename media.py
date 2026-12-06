@@ -3,9 +3,10 @@ import json
 import os
 import re
 import sys
+import time
 from html import unescape
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import getproxies, proxy_bypass
 
 import aiohttp
@@ -16,6 +17,7 @@ SOURCES = {
     "youtube": {"youtube.com", "youtu.be"},
     "instagram": {"instagram.com"},
     "soundcloud": {"soundcloud.com"},
+    "archive": {"archive.org"},
     "spotify": {"open.spotify.com"},
     "yandex": {"music.yandex.ru", "music.yandex.com", "music.yandex.kz"},
     "pinterest": {"pinterest.com", "pin.it"},
@@ -25,7 +27,7 @@ SOURCES = {
     "reddit": {"reddit.com", "redd.it"},
 }
 GALLERIES = {"instagram", "pinterest", "tiktok", "x", "reddit"}
-MUSIC = {"soundcloud", "spotify", "yandex", "vk_music"}
+MUSIC = {"soundcloud", "spotify", "yandex", "vk_music", "archive"}
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
 MAX_UPLOAD = 49 * 1024 * 1024
 MAX_ITEMS = 25
@@ -343,53 +345,135 @@ async def vk_music(url, directory):
 
 
 
-async def search_songs(query):
-    async def lookup(engine):
-        try:
-            raw = await run(*ytdlp(), "--flat-playlist", "--dump-single-json",
-                            "--", f"{engine}8:{query}", timeout=40, allow_failure=True)
-            catalog = json.loads(raw)
-        except (ValueError, TimeoutError):
-            return None
-        return catalog.get("entries") if isinstance(catalog, dict) else None
+SEARCH_CACHE = {}
+SEARCH_SOURCES = {"youtube": "YouTube", "soundcloud": "SoundCloud", "archive": "Internet Archive"}
 
-    soundcloud, youtube = await asyncio.gather(lookup("scsearch"), lookup("ytsearch"))
-    terms = set(re.findall(r"[^\W_]+", query.casefold()))
-    if not terms:
-        raise MediaError("Напишите название песни или имя исполнителя.")
+
+async def search_archive(query):
+    escaped = query.replace("\\", "\\\\").replace('"', '\\"')
+    expression = (
+        f'mediatype:audio AND (title:"{escaped}" OR creator:"{escaped}") '
+        'AND (licenseurl:creativecommons.org* OR licenseurl:"https://creativecommons.org"*)'
+    )
+    params = [("q", expression), ("output", "json"), ("rows", "4")]
+    params += [("fl[]", field) for field in ("identifier", "title", "creator")]
+    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=7)) as session:
+        async with session.get("https://archive.org/advancedsearch.php", params=params) as response:
+            response.raise_for_status()
+            docs = (await response.json(content_type=None)).get("response", {}).get("docs", [])
+
+        async def original_audio(doc):
+            identifier = doc.get("identifier")
+            if not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9._-]+", identifier):
+                return None
+            try:
+                async with session.get(f"https://archive.org/metadata/{identifier}") as response:
+                    response.raise_for_status()
+                    details = await response.json(content_type=None)
+            except (aiohttp.ClientError, TimeoutError, ValueError):
+                return None
+            if str(details.get("metadata", {}).get("access-restricted-item", "")).lower() == "true":
+                return None
+            for file in details.get("files", []):
+                name = file.get("name", "")
+                if (isinstance(name, str) and name.lower().endswith(".mp3")
+                        and str(file.get("private", "")).lower() != "true"):
+                    return {"title": doc.get("title"), "uploader": doc.get("creator"),
+                            "url": f"https://archive.org/download/{identifier}/{quote(name, safe='')}"}
+            return None
+
+        return [entry for entry in await asyncio.gather(*(original_audio(doc) for doc in docs)) if entry]
+
+
+async def lookup_songs(source, query):
+    if source == "archive":
+        return await search_archive(query)
+    engine = "ytsearch" if source == "youtube" else "scsearch"
+    raw = await run(*ytdlp(), "--flat-playlist", "--dump-single-json",
+                    "--", f"{engine}8:{query}", timeout=13, allow_failure=True)
+    catalog = json.loads(raw)
+    return catalog.get("entries") if isinstance(catalog, dict) else None
+
+
+def match_songs(source, entries, terms):
+    if not isinstance(entries, list):
+        return []
     minimum_overlap = len(terms) - (len(terms) > 4)
     versions = {"instrumental", "remix", "cover", "караоке", "инструментал"}
     matches = {}
-    for source, entries in (("soundcloud", soundcloud), ("youtube", youtube)):
-        if not isinstance(entries, list):
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, dict) or entry.get("has_drm") is True:
             continue
-        for position, entry in enumerate(entries):
-            if not isinstance(entry, dict) or entry.get("has_drm") is True:
-                continue
-            title = entry.get("title")
-            if not isinstance(title, str) or not title.strip():
-                continue
-            artist = str(entry.get("artist") or entry.get("uploader") or entry.get("channel") or "")
-            track = entry.get("webpage_url") or entry.get("url") or ""
-            if source == "youtube" and re.fullmatch(r"[a-zA-Z0-9_-]{11}", str(track)):
-                track = f"https://www.youtube.com/watch?v={track}"
-            if not isinstance(track, str) or source_for(track) != source:
-                continue
-            words = set(re.findall(r"[^\W_]+", f"{title} {artist}".casefold()))
-            overlap = len(terms & words)
-            if overlap < minimum_overlap:
-                continue
-            if "type beat" in title.casefold() and not {"type", "beat"} <= terms:
-                continue
-            alternate = bool((words & versions) - terms)
-            priority = (overlap, not alternate, -position)
-            matches.setdefault(track, (priority, (track, source, title.strip(), artist.strip())))
-    results = [item for _, item in sorted(matches.values(), key=lambda value: value[0], reverse=True)]
+        title = entry.get("title")
+        if not isinstance(title, str) or not title.strip():
+            continue
+        artist = entry.get("artist") or entry.get("uploader") or entry.get("channel") or ""
+        if isinstance(artist, list):
+            artist = ", ".join(str(item) for item in artist)
+        artist = str(artist)
+        track = entry.get("webpage_url") or entry.get("url") or ""
+        if source == "youtube" and re.fullmatch(r"[a-zA-Z0-9_-]{11}", str(track)):
+            track = f"https://www.youtube.com/watch?v={track}"
+        if not isinstance(track, str) or source_for(track) != source:
+            continue
+        words = set(re.findall(r"[^\W_]+", f"{title} {artist}".casefold()))
+        overlap = len(terms & words)
+        if overlap < minimum_overlap or ("type beat" in title.casefold() and not {"type", "beat"} <= terms):
+            continue
+        priority = (overlap, not bool((words & versions) - terms), -position)
+        matches.setdefault(track, (priority, (track, source, title.strip(), artist.strip())))
+    return [item for _, item in sorted(matches.values(), key=lambda value: value[0], reverse=True)]
+
+
+async def search_song_updates(query):
+    normalized = " ".join(query.casefold().split())
+    now = time.monotonic()
+    cached = SEARCH_CACHE.get(normalized)
+    if cached and cached[0] > now:
+        yield cached[1]
+        return
+
+    terms = set(re.findall(r"[^\W_]+", normalized))
+    if not terms:
+        raise MediaError("Напишите название песни или имя исполнителя.")
+
+    async def lookup(source):
+        try:
+            entries = await lookup_songs(source, query)
+        except (aiohttp.ClientError, ValueError, TimeoutError):
+            return False, []
+        return isinstance(entries, list), match_songs(source, entries, terms)
+
+    tasks = [asyncio.create_task(lookup(source)) for source in SEARCH_SOURCES]
+    results = []
+    connected = False
+    try:
+        for finished in asyncio.as_completed(tasks):
+            ok, matches = await finished
+            connected |= ok
+            if matches:
+                results.extend(matches[:min(6, 12 - len(results))])
+                yield list(results)
+            if len(results) >= 12:
+                break
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     if not results:
-        if soundcloud is None and youtube is None:
+        if not connected:
             raise MediaError("Сервисы поиска музыки сейчас недоступны. Попробуйте позже.")
         raise MediaError("Не нашёл совпадений. Попробуйте указать название и исполнителя.")
-    return results[:10]
+    if len(SEARCH_CACHE) >= 256:
+        SEARCH_CACHE.pop(next(iter(SEARCH_CACHE)))
+    SEARCH_CACHE[normalized] = (time.monotonic() + 300, results)
+
+
+async def search_songs(query):
+    async for results in search_song_updates(query):
+        pass
+    return results
 
 
 async def spotify_tracks(url, directory):
