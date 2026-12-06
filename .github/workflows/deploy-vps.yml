@@ -318,22 +318,33 @@ jobs:
                    "-of", "csv=p=0", str(file)], text=True))
 
           async def check_loose_cannon():
+              async def verified(label, download):
+                  try:
+                      file, actual_url = await download
+                      duration = audio_duration(file)
+                  except MediaError as error:
+                      print(f"Loose Cannon {label}: {error}")
+                      return False
+                  if file.suffix != ".mp3" or not 195 <= duration <= 220:
+                      print(f"Loose Cannon {label}: incomplete or mismatched audio ({duration:.1f}s)")
+                      return False
+                  print(f"Loose Cannon {label}: full MP3 verified; {duration:.1f}s; {actual_url}")
+                  return True
+
+              async def from_spotify(directory):
+                  spotify = "https://open.spotify.com/track/314Yxdn9TQRryVBrhzHl9C"
+                  files, _ = await fetch(spotify, "spotify", directory, "audio")
+                  return files[0], spotify
+
               with TemporaryDirectory() as work:
-                  files, _ = await fetch("https://open.spotify.com/track/314Yxdn9TQRryVBrhzHl9C",
-                                         "spotify", Path(work), "audio")
-                  duration = audio_duration(files[0])
-                  if files[0].suffix != ".mp3" or not 195 <= duration <= 220:
-                      raise MediaError("Loose Cannon Spotify check did not get the full MP3")
-                  print(f"Loose Cannon Spotify link: full MP3 verified; {duration:.1f}s")
+                  spotify_ok = await verified("Spotify link", from_spotify(Path(work)))
               tracks = await search_songs("Gift Giver Loose Cannon")
               selected = ("https://soundcloud.com/giftgiverofficial/loose-cannon-1",
                           "soundcloud", "Loose Cannon (feat. Frankie Palmeri)", "Gift Giver")
               with TemporaryDirectory() as work:
-                  file, actual_url = await fetch_song(selected, Path(work), tracks)
-                  duration = audio_duration(file)
-                  if not 195 <= duration <= 220:
-                      raise MediaError("Loose Cannon search result did not get the full MP3")
-                  print(f"Loose Cannon search button: full MP3 verified; {duration:.1f}s; {actual_url}")
+                  button_ok = await verified("search button", fetch_song(selected, Path(work), tracks))
+              if not spotify_ok or not button_ok:
+                  raise MediaError("Loose Cannon did not pass the download checks")
 
           async def check_download(query, preferred, minimum_duration, maximum_duration):
               try:
