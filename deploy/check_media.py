@@ -3,8 +3,9 @@
 import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.request import urlretrieve
 
-from media import MediaError, fetch, search_songs
+from media import MediaError, fetch, identify, search_songs
 
 
 async def check_file(source, action, url):
@@ -22,7 +23,22 @@ async def check_search():
     sources = sorted({source for _, source, _, _ in tracks})
     if "youtube" not in sources:
         raise MediaError("поиск отдал результаты только из " + ", ".join(sources))
-    return f"{len(tracks)} results, " + ", ".join(sources)
+    url = next(url for url, source, _, _ in tracks if source == "youtube")
+    audio = await check_file("youtube", "audio", url)
+    return f"{len(tracks)} results, {', '.join(sources)}; selected {audio}"
+
+
+async def check_shazam():
+    with TemporaryDirectory() as work:
+        directory = Path(work)
+        sample = directory / "Gloria.ogg"
+        await asyncio.to_thread(urlretrieve,
+            "https://raw.githubusercontent.com/shazamio/ShazamIO/master/examples/data/Gloria.ogg",
+            sample)
+        track = await identify(sample, None, directory)
+        if not track or "Gloria Gaynor — I Will Survive" not in track:
+            raise MediaError("контрольный трек не распознан")
+        return "Gloria Gaynor — I Will Survive"
 
 
 async def report(label, test):
@@ -50,6 +66,7 @@ async def main():
             "https://api.soundcloud.com/tracks/soundcloud%3Atracks%3A2016755567")),
         ("Instagram Reels", check_file("instagram", "video",
             "https://www.instagram.com/reel/DgXnq0_g5bZ/")),
+        ("Shazam", check_shazam()),
         ("VK audio", check_file("vk_music", "audio", "https://vk.ru/audio456326545_456241427")),
         ("Yandex Music", check_file("yandex", "audio",
             "https://music.yandex.ru/album/20446342/track/97578203")),

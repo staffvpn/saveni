@@ -46,6 +46,7 @@ jobs:
       actions: read
       contents: write
     env:
+      PHASE: ${{ inputs.phase }}
       VPS_HOST: ${{ inputs.host }}
       VPS_FINGERPRINT: ${{ inputs.fingerprint }}
       GH_TOKEN: ${{ github.token }}
@@ -98,7 +99,7 @@ jobs:
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts"
             -o ConnectTimeout=10 "root@$VPS_HOST")
           "${ssh_cmd[@]}" 'id -un && hostname'
-          if [[ "${{ inputs.phase }}" == verify ]]; then
+          if [[ "$PHASE" == verify ]]; then
             gh api "repos/$GITHUB_REPOSITORY/contents/deploy/check_media.py?ref=$GITHUB_SHA" --jq .content |
               base64 -d | "${ssh_cmd[@]}" 'systemctl is-active --quiet saveni && cd /opt/saveni && runuser -u saveni -- .venv/bin/python -u -' |
               tee "$dir/report"
