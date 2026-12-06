@@ -11,6 +11,9 @@ from urllib.request import getproxies, proxy_bypass
 
 import aiohttp
 from shazamio import Shazam
+from yandex_music import ClientAsync
+from yandex_music.exceptions import InvalidBitrateError, UnauthorizedError, YandexMusicError
+from yandex_music.utils.request_async import Request
 
 
 SOURCES = {
@@ -251,6 +254,48 @@ async def extract_audio(path, target, seconds=None):
     return target
 
 
+async def download_yandex(url, directory, token):
+    path = urlsplit(url).path
+    track_match = re.fullmatch(r"/(?:album/(\d+)/)?track/(\d+)/?", path)
+    album_match = re.fullmatch(r"/album/(\d+)/?", path)
+    if not track_match and not album_match:
+        raise MediaError("Пришлите ссылку Яндекс Музыки на трек или альбом.")
+
+    client = ClientAsync(token, request=Request(timeout=15))
+    try:
+        if track_match:
+            album_id, track_id = track_match.groups()
+            key = f"{track_id}:{album_id}" if album_id else track_id
+            tracks = await client.tracks(key)
+        else:
+            album = await client.albums_with_tracks(album_match[1])
+            tracks = [track for volume in (album.volumes or []) for track in volume] if album else []
+
+        files = []
+        for index, track in enumerate(tracks[:MAX_ITEMS], start=1):
+            if track.available is False:
+                continue
+            try:
+                payload = await track.download_bytes_async(codec="mp3", bitrate_in_kbps=320)
+            except InvalidBitrateError:
+                try:
+                    payload = await track.download_bytes_async(codec="mp3", bitrate_in_kbps=192)
+                except InvalidBitrateError:
+                    continue
+            if payload and payload.startswith((b"ID3", b"\xff")) and len(payload) <= MAX_UPLOAD:
+                name = re.sub(r"[^\w .-]", "_", track.title or str(track.id))[:95].strip(". ")
+                target = directory / f"{index:02d} - {name or track.id}.mp3"
+                target.write_bytes(payload)
+                files.append(target)
+    except UnauthorizedError as error:
+        raise MediaError("Яндекс Музыка отклонила авторизацию. Администратору нужно переподключить аккаунт.") from error
+    except YandexMusicError as error:
+        raise MediaError("Яндекс Музыка не выдала аудиофайл для подключённого аккаунта на этом сервере.") from error
+    if not files:
+        raise MediaError("Яндекс Музыка не предоставила доступный MP3 для этой ссылки.")
+    return files
+
+
 async def fetch(url, source, directory, action):
     if source == "youtube" and action == "text":
         metadata = await ytdlp_metadata(url, single_video=True)
@@ -270,6 +315,8 @@ async def fetch(url, source, directory, action):
         return images, ""
     if source == "spotify":
         return await spotify_tracks(url, directory), ""
+    if source == "yandex" and (token := os.getenv("YANDEX_MUSIC_TOKEN")):
+        return await download_yandex(url, directory, token), ""
     if source in GALLERIES:
         items, description = await gallery_info(url) if action in {"text", "all"} else ([], "")
         if not description and (action == "text" or action == "all" and source == "instagram"):
@@ -311,7 +358,7 @@ async def fetch(url, source, directory, action):
                                  height=height, playlist=source in MUSIC or source == "vk_wall",
                                  explain_failure=action == "audio" and source in {"soundcloud", "youtube"})
     if source == "yandex" and not files:
-        raise MediaError("Не удалось получить аудиофайл из Яндекс Музыки по этой ссылке.")
+        raise MediaError("Яндекс Музыка не отдала файл без авторизации. Администратору нужно подключить аккаунт Яндекса.")
     return files, ""
 
 

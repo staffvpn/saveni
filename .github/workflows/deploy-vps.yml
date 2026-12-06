@@ -106,7 +106,8 @@ jobs:
           previous=$(git rev-parse HEAD)
           git fetch origin main
           git checkout --detach "$1"
-          if ! .venv/bin/python -c 'import bot,media'; then
+          if ! .venv/bin/pip install -q -r requirements.txt ||
+             ! .venv/bin/python -c 'import bot,media'; then
             git checkout --detach "$previous"
             exit 1
           fi
