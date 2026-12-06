@@ -14,7 +14,7 @@ import aiohttp
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatMemberStatus, ChatType
-from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     ChatMemberUpdated, ChosenInlineResult, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -29,7 +29,7 @@ from webapp import (
 from media import (
     audio_cover, GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
     best_matches, collection_items, collection_track, is_collection, find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
-    search_song_updates, SEARCH_SOURCES,
+    fetch_song, search_song_updates, SEARCH_SOURCES,
 )
 
 router = Router()
@@ -321,8 +321,10 @@ async def send_file(message, path):
     try:
         if suffix == ".mp3":
             cover = await audio_cover(path)
-            await message.reply_audio(upload, caption=SIGNATURE, reply_markup=playlist_markup(),
-                                      thumbnail=FSInputFile(cover) if cover else None)
+            sent = await message.reply_audio(upload, caption=SIGNATURE, reply_markup=playlist_markup(),
+                                             thumbnail=FSInputFile(cover) if cover else None)
+            count_files(1)
+            return sent
         elif suffix == ".mp4":
             await message.reply_video(upload, caption=SIGNATURE, supports_streaming=True)
         elif suffix in ALBUM_PHOTOS and path.stat().st_size <= PHOTO_LIMIT:
@@ -405,16 +407,38 @@ async def show_song_choices(message, user_id, text, prompt="Выберите з�
     async for tracks in search_song_updates(text):
         buttons = []
         for i, (url, source, title, artist) in enumerate(tracks):
-            actions[str(i)] = (url, source, "audio")
+            key = f"song{i}"
+            actions[key] = (url, source, title, artist)
             name = f"{title} · {artist}" if artist and artist.casefold() not in title.casefold() else title
             buttons.append([InlineKeyboardButton(
-                text=f"{name[:64]} · {SEARCH_SOURCES[source]}", callback_data=f"media:{code}:{i}",
+                text=f"{name[:64]} · {SEARCH_SOURCES[source]}", callback_data=f"media:{code}:{key}",
             )])
         markup = keyboard(buttons)
         if menu_message:
             await menu_message.edit_reply_markup(reply_markup=markup)
         else:
             menu_message = await message.reply(prompt, reply_markup=markup)
+
+
+async def deliver_song(message, user_id, selected, alternatives):
+    url, source, _, _ = selected
+
+    async def job(directory):
+        if file_id := cached_audio(url):
+            try:
+                await message.reply_audio(file_id, caption=SIGNATURE, reply_markup=playlist_markup())
+            except TelegramBadRequest:
+                logging.info("Cached audio rejected by Telegram, reloading")
+            else:
+                count_files(1)
+                return
+        path, actual_url = await fetch_song(selected, directory, alternatives)
+        sent = await send_file(message, path)
+        if not sent or not sent.audio:
+            raise MediaError("Не удалось отправить MP3 в Telegram.")
+        remember_audio(sent.audio.file_id, url, actual_url)
+
+    await perform(message, user_id, job, "vk" if source.startswith("vk") else source)
 
 
 async def deliver_collection(message, user_id, url, source):
@@ -761,6 +785,9 @@ async def choose(query, bot):
         return
     await query.answer()
     if await authorize(query.message, bot, user_id):
+        if action.startswith("song"):
+            await deliver_song(query.message, user_id, actions[action], tuple(actions.values()))
+            return
         url, source, operation = actions[action]
         await process_link(query.message, user_id, url, source, operation)
 
@@ -841,6 +868,12 @@ async def incoming(message, bot):
 def cached_audio(url):
     row = db.execute("SELECT file_id FROM audio_cache WHERE url = ?", (url,)).fetchone()
     return row[0] if row else None
+
+
+def remember_audio(file_id, *urls):
+    with db:
+        db.executemany("INSERT OR REPLACE INTO audio_cache VALUES (?, ?)",
+                       ((url, file_id) for url in dict.fromkeys(urls)))
 
 
 def remember_inline(result_id, entry):
@@ -968,10 +1001,7 @@ async def deliver_inline(chosen: ChosenInlineResult, bot):
     try:
         async with slots, asyncio.timeout(300):
             with TemporaryDirectory(prefix="saveni-") as directory:
-                files, _ = await fetch(url, source, Path(directory), "audio")
-                track = next((path for path in files if path.suffix.lower() == ".mp3"), None)
-                if track is None:
-                    raise MediaError("Не удалось скачать MP3 для этой записи. Выберите другую версию.")
+                track, actual_url = await fetch_song((url, source, title, artist), Path(directory))
                 # An inline message can only take an already uploaded file, so the track
                 # goes through the user's chat with the bot first and is removed right away.
                 try:
@@ -1001,8 +1031,7 @@ async def deliver_inline(chosen: ChosenInlineResult, bot):
     if file_id is None:
         record_request("inline", False)
         return
-    with db:
-        db.execute("INSERT OR REPLACE INTO audio_cache VALUES (?, ?)", (url, file_id))
+    remember_audio(file_id, url, actual_url)
     try:
         await bot.edit_message_media(inline_message_id=message_id,
                                      media=InputMediaAudio(media=file_id, caption=SIGNATURE),

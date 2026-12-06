@@ -1037,6 +1037,69 @@ async def best_matches(query, limit=3):
     return ranked[:limit]
 
 
+def recording_key(title, artist):
+    """Keep edition and guest credits while removing publishing labels."""
+    title = re.sub(
+        r"\s*[(\[]\s*(?:official(?: music)? (?:audio|video)|album track|lyric video|visualizer)\s*[)\]]",
+        "", title, flags=re.I,
+    )
+    artist = re.split(r",\s*|\s+(?:feat(?:uring)?|ft)\.?\s+", artist, maxsplit=1, flags=re.I)[0]
+    artist = re.sub(r"\s*(?:-\s*topic|vevo)$", "", artist, flags=re.I)
+    track = title
+    parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
+    if len(parts) == 2 and (not artist or parts[0].casefold() == artist.casefold()):
+        artist, track = parts
+    track = re.sub(r"\b(?:feat(?:uring)?|ft)\.?(?=\s)", "feat", track, flags=re.I)
+    return tuple(" ".join(re.findall(r"[^\W_]+", part.casefold())) for part in (artist, track))
+
+
+async def fetch_song(selected, directory, alternatives=()):
+    """Try another publication of the chosen recording when its source fails."""
+    url, source, title, artist = selected
+    key = recording_key(title, artist)
+    attempted = set()
+
+    async def attempt(link, provider):
+        attempted.add(link)
+        folder = directory / f"source-{len(attempted)}"
+        folder.mkdir()
+        try:
+            async with asyncio.timeout(60):
+                files, _ = await fetch(link, provider, folder, "audio")
+        except TimeoutError:
+            return None, "Источник слишком долго отвечает."
+        except MediaError as error:
+            return None, str(error)
+        path = next((file for file in files if file.suffix.lower() == ".mp3"), None)
+        return path, "Источник не выдал полный MP3."
+
+    async def try_alternatives(candidates):
+        for link, provider, name, performer in candidates:
+            if len(attempted) >= 4:
+                break
+            if link in attempted or recording_key(name, performer) != key:
+                continue
+            path, _ = await attempt(link, provider)
+            if path:
+                return path, link
+        return None
+
+    path, error = await attempt(url, source)
+    if path:
+        return path, url
+    if all(key):
+        if result := await try_alternatives(alternatives):
+            return result
+        if len(attempted) < 4:
+            try:
+                candidates = await search_songs(" ".join(key))
+            except MediaError:
+                candidates = []
+            if result := await try_alternatives(candidates):
+                return result
+    raise MediaError(f"{SEARCH_SOURCES.get(source, source)}: {error} Доступную копию этой записи не нашёл.")
+
+
 def is_collection(url, source):
     path = urlsplit(url).path
     if source == "spotify":
@@ -1141,19 +1204,35 @@ def find_track_list(node):
     return None
 
 
-async def spotify_embed_titles(session, kind, identifier):
-    """Read the public embed player: works without API keys for albums and playlists."""
+async def spotify_embed(session, kind, identifier):
     async with session.get(f"https://open.spotify.com/embed/{kind}/{identifier}",
                            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                                   "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}) as response:
         if response.status != 200:
-            return []
-        html = (await response.content.read(4 * 1024 * 1024)).decode("utf-8", errors="replace")
+            return {}
+        html = await response.text(errors="replace")
     match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
+    return json.loads(match[1]) if match else {}
+
+
+async def spotify_track_info(session, url, identifier):
     try:
-        tracks = find_track_list(json.loads(match[1])) if match else None
-    except ValueError:
-        tracks = None
+        payload = await spotify_embed(session, "track", identifier)
+        entity = payload.get("props", {}).get("pageProps", {}).get("state", {}).get("data", {}).get("entity", {})
+        title = entity.get("title") or entity.get("name")
+        artists = entity.get("artists") or []
+        if title and artists and artists[0].get("name"):
+            return title, artists[0]["name"]
+    except (aiohttp.ClientError, TimeoutError, ValueError):
+        pass
+    async with session.get("https://open.spotify.com/oembed", params={"url": url}) as response:
+        item = await response.json(content_type=None) if response.status == 200 else {}
+    return item.get("title") or "", ""
+
+
+async def spotify_embed_titles(session, kind, identifier):
+    """Read the public embed player for albums and playlists."""
+    tracks = find_track_list(await spotify_embed(session, kind, identifier))
     titles = []
     for track in tracks or []:
         if isinstance(track, dict) and isinstance(track.get("title"), str) and track["title"].strip():
@@ -1191,20 +1270,21 @@ async def spotify_api_titles(session, kind, identifier):
     return titles
 
 
-async def spotify_titles(url):
+def spotify_reference(url):
     path = urlsplit(url).path.strip("/").split("/")
     kind, identifier = path[-2:] if len(path) >= 2 else ("", "")
     if kind not in {"track", "album", "playlist"} or not re.fullmatch(r"[a-zA-Z0-9]{22}", identifier):
         raise MediaError("Пришлите ссылку Spotify на трек, альбом или плейлист.")
+    return kind, identifier
+
+
+async def spotify_titles(url):
+    kind, identifier = spotify_reference(url)
     try:
         async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=20)) as session:
             if kind == "track":
-                async with session.get("https://open.spotify.com/oembed", params={"url": url}) as response:
-                    item = await response.json(content_type=None) if response.status == 200 else {}
-                titles = [item["title"]] if item.get("title") else []
-                embedded = await spotify_embed_titles(session, kind, identifier)
-                if embedded:
-                    titles = embedded[:1]
+                title, artist = await spotify_track_info(session, url, identifier)
+                titles = [f"{artist} {title}".strip()] if title else []
             else:
                 titles = await spotify_api_titles(session, kind, identifier)
                 if not titles:
@@ -1217,6 +1297,25 @@ async def spotify_titles(url):
 
 
 async def spotify_tracks(url, directory):
+    kind, identifier = spotify_reference(url)
+    if kind == "track":
+        try:
+            async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=10)) as session:
+                title, artist = await spotify_track_info(session, url, identifier)
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            raise MediaError("Spotify сейчас не отдаёт данные трека.") from None
+        if not title:
+            raise MediaError("Spotify не выдал название трека.")
+        name = f"{artist} {title}".strip()
+        key = recording_key(title, artist)
+        candidates = await best_matches(name, 20)
+        matches = [entry for entry in candidates if recording_key(*entry[2:])[1] == key[1]
+                   and (not artist or recording_key(*entry[2:])[0] == key[0])]
+        if not matches:
+            raise MediaError(f"Нашёл в Spotify «{title}». Доступную для скачивания копию этой записи не нашёл.")
+        file, _ = await fetch_song(matches[0], directory, matches[1:])
+        return [file]
+
     titles = await spotify_titles(url)
     files = []
     for index, title in enumerate(titles):

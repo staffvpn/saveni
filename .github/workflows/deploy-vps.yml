@@ -310,7 +310,31 @@ jobs:
           import time
           from pathlib import Path
           from tempfile import TemporaryDirectory
-          from media import MediaError, fetch, search_song_updates, search_songs
+          from urllib.request import Request, urlopen
+          from media import MediaError, fetch, fetch_song, search_song_updates, search_songs
+          def audio_duration(file):
+              return float(subprocess.check_output(
+                  ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                   "-of", "csv=p=0", str(file)], text=True))
+
+          async def check_loose_cannon():
+              with TemporaryDirectory() as work:
+                  files, _ = await fetch("https://open.spotify.com/track/314Yxdn9TQRryVBrhzHl9C",
+                                         "spotify", Path(work), "audio")
+                  duration = audio_duration(files[0])
+                  if files[0].suffix != ".mp3" or not 195 <= duration <= 220:
+                      raise MediaError("Loose Cannon Spotify check did not get the full MP3")
+                  print(f"Loose Cannon Spotify link: full MP3 verified; {duration:.1f}s")
+              tracks = await search_songs("Gift Giver Loose Cannon")
+              selected = ("https://soundcloud.com/giftgiverofficial/loose-cannon-1",
+                          "soundcloud", "Loose Cannon (feat. Frankie Palmeri)", "Gift Giver")
+              with TemporaryDirectory() as work:
+                  file, actual_url = await fetch_song(selected, Path(work), tracks)
+                  duration = audio_duration(file)
+                  if not 195 <= duration <= 220:
+                      raise MediaError("Loose Cannon search result did not get the full MP3")
+                  print(f"Loose Cannon search button: full MP3 verified; {duration:.1f}s; {actual_url}")
+
           async def check_download(query, preferred, minimum_duration, maximum_duration):
               try:
                   results = await search_songs(query)
@@ -328,13 +352,20 @@ jobs:
                       for file in files:
                           if file.suffix != ".mp3":
                               continue
-                          duration = float(subprocess.check_output(
-                              ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                               "-of", "csv=p=0", str(file)], text=True))
+                          duration = audio_duration(file)
                           if minimum_duration <= duration <= maximum_duration:
                               print(f"{query}: {title} — {artist}; {source}; MP3 verified; {duration:.1f}s; {file.stat().st_size} bytes")
                               return
               print(f"{query}: full MP3 unavailable in search results")
+
+          def check_hitmos():
+              for path in ("/", "/song/82309984"):
+                  try:
+                      with urlopen(Request(f"https://ru.hitmos.site{path}",
+                                           headers={"User-Agent": "Mozilla/5.0"}), timeout=8) as response:
+                          print(f"Hitmos {path}: HTTP {response.status}")
+                  except OSError as error:
+                      print(f"Hitmos {path}: {error}")
 
           async def main():
               with TemporaryDirectory() as work:
@@ -349,8 +380,9 @@ jobs:
               async for tracks in search_song_updates("малина"):
                   print(f"{time.monotonic()-started:.1f}s: {len(tracks)} tracks")
               await asyncio.gather(
-                  check_download("Gift Giver Loose Cannon", "youtube", 195, 220),
+                  check_loose_cannon(),
                   check_download("ChipaChip Old School", "lmusic", 165, 195),
+                  asyncio.to_thread(check_hitmos),
               )
           asyncio.run(main())
           CHECK
