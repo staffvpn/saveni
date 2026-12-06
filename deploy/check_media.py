@@ -106,7 +106,7 @@ async def check_playlists():
     results = []
     for source, url in (("spotify", "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"),
                         ("youtube", "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"),
-                        ("soundcloud", "https://soundcloud.com/soundcloud-hustle/sets/drill-trap-hits")):
+                        ("soundcloud", "https://soundcloud.com/user953029924/sets/set-music")):
         try:
             items = await collection_items(url, source)
             results.append(f"{source} {len(items)}: {items[0][2] if items else '-'}")
