@@ -631,14 +631,40 @@ async def published_music_title(url, source):
 
 
 SEARCH_CACHE = {}
-SEARCH_SOURCES = {"yandex": "Яндекс Музыка", "youtube": "YouTube", "soundcloud": "SoundCloud",
-                  "archive": "Internet Archive"}
+SEARCH_SOURCES = {"yandex": "Яндекс Музыка", "vk_music": "VK Музыка", "youtube": "YouTube",
+                  "soundcloud": "SoundCloud", "archive": "Internet Archive"}
+SEARCH_TOKENS = {"yandex": "YANDEX_MUSIC_TOKEN", "vk_music": "VK_AUDIO_TOKEN"}
 
 
 def active_search_sources():
-    """Yandex Music search needs the account token; the other catalogs are public."""
+    """Yandex and VK search need account tokens; the other catalogs are public."""
     return [source for source in SEARCH_SOURCES
-            if source != "yandex" or os.getenv("YANDEX_MUSIC_TOKEN")]
+            if source not in SEARCH_TOKENS or os.getenv(SEARCH_TOKENS[source])]
+
+
+async def search_vk(query):
+    agent = os.getenv("VK_AUDIO_USER_AGENT", "").strip('"')
+    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=8)) as session:
+        async with session.post(
+            "https://api.vk.com/method/audio.search",
+            data={"v": "5.199", "q": query, "count": "10", "access_token": os.getenv("VK_AUDIO_TOKEN")},
+            headers={"User-Agent": agent} if agent else None,
+        ) as response:
+            response.raise_for_status()
+            result = await response.json(content_type=None)
+    items = (result.get("response") or {}).get("items") if isinstance(result, dict) else None
+    if not isinstance(items, list):
+        return None
+    entries = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get("url"):
+            continue
+        key = f"_{item['access_key']}" if item.get("access_key") else ""
+        entries.append({
+            "title": item.get("title") or "", "artist": item.get("artist") or "",
+            "webpage_url": f"https://vk.com/audio{item.get('owner_id')}_{item.get('id')}{key}",
+        })
+    return entries
 
 
 async def search_yandex(query):
@@ -698,6 +724,8 @@ async def lookup_songs(source, query):
         return await search_archive(query)
     if source == "yandex":
         return await search_yandex(query)
+    if source == "vk_music":
+        return await search_vk(query)
     engine = "ytsearch" if source == "youtube" else "scsearch"
     search_query = f"{query} песня music" if source == "youtube" else query
     raw = await run(*ytdlp(), "--flat-playlist", "--dump-single-json",
@@ -725,7 +753,8 @@ def match_songs(source, entries, terms):
         track = entry.get("webpage_url") or entry.get("url") or ""
         if source == "youtube" and re.fullmatch(r"[a-zA-Z0-9_-]{11}", str(track)):
             track = f"https://www.youtube.com/watch?v={track}"
-        if not isinstance(track, str) or source_for(track) != source:
+        found = find_link(track) if isinstance(track, str) else None
+        if not found or found[1] != source and source_for(track) != source:
             continue
         words = set(re.findall(r"[^\W_]+", f"{title} {artist}".casefold()))
         overlap = len(terms & words)

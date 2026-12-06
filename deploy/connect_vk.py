@@ -11,6 +11,36 @@ from tempfile import TemporaryDirectory
 from media import MediaError, download_vk_audio, find_link
 
 
+def login_for_token():
+    """Sign in with the account login and password typed here; neither is stored."""
+    try:
+        import vkaudiotoken
+        from vkaudiotoken import TokenException
+    except ImportError:
+        raise SystemExit("Сначала установите библиотеку: .venv/bin/pip install vkaudiotoken") from None
+    login = input("Логин VK (телефон или почта): ").strip()
+    password = getpass("Пароль VK: ")
+    errors = []
+    for name, receive in (("VK Official", vkaudiotoken.get_vk_official_token),
+                          ("Kate Mobile", vkaudiotoken.get_kate_token)):
+        code = "GET_CODE"
+        for _ in range(2):
+            try:
+                result = receive(login, password, code)
+                print(f"Токен получен через клиент {name}.")
+                return result["token"], result["user_agent"]
+            except TokenException as error:
+                if error.code == TokenException.TWOFA_REQ and code == "GET_CODE":
+                    code = input("VK прислал код подтверждения. Введите его: ").strip()
+                    continue
+                errors.append(f"{name}: {error.extra or error.code}")
+                break
+            except Exception as error:
+                errors.append(f"{name}: {type(error).__name__}")
+                break
+    raise SystemExit("VK не выдал токен.\n" + "\n".join(errors))
+
+
 async def main():
     if os.geteuid() != 0 or not sys.stdin.isatty():
         raise SystemExit("Запустите эту команду в терминале VPS под администратором.")
@@ -21,10 +51,13 @@ async def main():
     url = input("Прямая ссылка VK на трек для проверки: ").strip()
     if not find_link(url) or find_link(url)[1] != "vk_music":
         raise SystemExit("Нужна прямая ссылка VK на аудиозапись.")
-    token = getpass("Токен с доступом к VK Audio: ").strip()
+    token = getpass("Токен VK Audio (оставьте пустым, чтобы войти по логину и паролю): ").strip()
+    if token:
+        user_agent = input("User-Agent для этого токена, если нужен: ").strip()
+    else:
+        token, user_agent = login_for_token()
     if not re.fullmatch(r"[a-zA-Z0-9._~-]+", token):
         raise SystemExit("Проверьте формат токена.")
-    user_agent = input("User-Agent для этого токена, если нужен: ").strip()
     if any(char in user_agent for char in '\r\n"\\'):
         raise SystemExit("Проверьте формат User-Agent.")
 
