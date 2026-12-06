@@ -20,14 +20,14 @@ from aiogram.types import (
     ChatMemberUpdated, ChosenInlineResult, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
     InlineQuery, InlineQueryResultArticle, InlineQueryResultCachedAudio, InlineQueryResultsButton,
     InputMediaAudio, InputMediaPhoto, InputMediaVideo, InputTextMessageContent, KeyboardButton,
-    MenuButtonWebApp, ReplyKeyboardMarkup, WebAppInfo,
+    BotCommand, MenuButtonWebApp, ReplyKeyboardMarkup, WebAppInfo,
 )
 
 from webapp import (
     PlaylistServer, add_to_playlist, init_playlists, save_track, track_by_file,
 )
 from media import (
-    GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
+    audio_cover, GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
     find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
     search_song_updates, SEARCH_SOURCES,
 )
@@ -319,7 +319,9 @@ async def send_file(message, path):
     suffix = path.suffix.lower()
     try:
         if suffix == ".mp3":
-            await message.reply_audio(upload, caption=SIGNATURE, reply_markup=playlist_markup())
+            cover = await audio_cover(path)
+            await message.reply_audio(upload, caption=SIGNATURE, reply_markup=playlist_markup(),
+                                      thumbnail=FSInputFile(cover) if cover else None)
         elif suffix == ".mp4":
             await message.reply_video(upload, caption=SIGNATURE, supports_streaming=True)
         elif suffix in ALBUM_PHOTOS and path.stat().st_size <= PHOTO_LIMIT:
@@ -805,6 +807,20 @@ async def inline_search(query: InlineQuery, bot):
     await query.answer(results, cache_time=120, is_personal=True)
 
 
+@router.message(Command("playlist"), F.chat.type == ChatType.PRIVATE)
+@router.message(F.chat.type == ChatType.PRIVATE, F.text == PLAYLIST)
+async def open_playlist(message):
+    if not webapp_url:
+        await message.answer("Плейлист пока не подключён.")
+        return
+    count, = db.execute("SELECT COUNT(*) FROM playlist WHERE user_id = ?",
+                        (message.from_user.id,)).fetchone()
+    text = (f"В плейлисте треков: {count}." if count else
+            "Плейлист пуст. Нажмите «В плейлист» под любым треком, и он появится здесь.")
+    await message.answer(text, reply_markup=keyboard([[InlineKeyboardButton(
+        text="Открыть плейлист", web_app=WebAppInfo(url=webapp_url))]]))
+
+
 @router.callback_query(F.data.regexp(r"^pl(?::\d+)?$"))
 async def add_track(query):
     """Any listener can save the track under a message to their own playlist."""
@@ -860,9 +876,11 @@ async def deliver_inline(chosen: ChosenInlineResult, bot):
                 # An inline message can only take an already uploaded file, so the track
                 # goes through the user's chat with the bot first and is removed right away.
                 try:
+                    cover = await audio_cover(track)
                     sent = await bot.send_audio(
                         user_id, FSInputFile(track), title=title[:64] or None,
                         performer=artist[:64] or None, disable_notification=True,
+                        thumbnail=FSInputFile(cover) if cover else None,
                     )
                 except TelegramForbiddenError:
                     await fail(f"Откройте @{bot_username} и нажмите «Старт», затем выберите трек ещё раз.")
@@ -931,6 +949,13 @@ async def main():
                 set_signature(me.username)
             server = PlaylistServer(bot, token, db, data)
             await server.start(int(os.getenv("WEBAPP_PORT", "8080")))
+            try:
+                await bot.set_my_commands([
+                    BotCommand(command="start", description="Начать и как пользоваться"),
+                    BotCommand(command="playlist", description="Мой плейлист"),
+                ])
+            except TelegramAPIError as error:
+                logging.warning("Commands not set: %s", error)
             if webapp_url:
                 try:
                     await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(

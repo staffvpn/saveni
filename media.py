@@ -347,7 +347,8 @@ async def download_ytdlp(url, directory, audio=False, height=None, playlist=Fals
                     "-x", "--audio-format", "mp3", "--audio-quality", "2",
                     # Telegram shows the ID3 title and artist; without them it shows the file name.
                     "-o", "%(playlist_index|0)s-%(artist,creator,uploader|Unknown).60B - %(track,title).90B.%(ext)s",
-                    "--embed-metadata", *TAG_OPTIONS]
+                    "--embed-metadata", *TAG_OPTIONS,
+                    "--embed-thumbnail", "--convert-thumbnails", "jpg"]
     else:
         ceiling = height or 1080
         options += ["-f", f"bv*[height<={ceiling}]+ba/b[height<={ceiling}]/b[height<=?{ceiling}]",
@@ -367,6 +368,19 @@ def ready_files(directory):
     return sorted(path for path in directory.rglob("*")
                   if path.is_file() and path.suffix.lower() in extensions
                   and 0 < path.stat().st_size <= MAX_UPLOAD)[:MAX_ITEMS]
+
+
+async def audio_cover(path):
+    """Square 320px JPEG from the MP3's embedded artwork, for Telegram's audio thumbnail."""
+    target = path.with_name(path.stem + ".cover.jpeg")
+    try:
+        await run("ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(path), "-an",
+                  "-frames:v", "1", "-vf",
+                  "scale=320:320:force_original_aspect_ratio=increase,crop=320:320",
+                  "-q:v", "4", str(target), timeout=20)
+    except (MediaError, TimeoutError, OSError):
+        return None
+    return target if target.exists() and 0 < target.stat().st_size <= 200 * 1024 else None
 
 
 async def extract_audio(path, target, seconds=None):

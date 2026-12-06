@@ -42,18 +42,23 @@ def init_playlists(db):
             PRIMARY KEY (user_id, track_id)
         );
     """)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(tracks)")}
+    if "thumb_file_id" not in columns:
+        db.execute("ALTER TABLE tracks ADD COLUMN thumb_file_id TEXT")
 
 
 def save_track(db, audio):
     """Store a Telegram Audio object and return its track id."""
     title = audio.title or Path(audio.file_name or "Трек").stem
+    thumb = getattr(audio, "thumbnail", None)
     with db:
         db.execute("""
-            INSERT INTO tracks (file_unique_id, file_id, title, performer, duration)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(file_unique_id) DO UPDATE SET file_id = excluded.file_id
+            INSERT INTO tracks (file_unique_id, file_id, title, performer, duration, thumb_file_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_unique_id) DO UPDATE SET file_id = excluded.file_id,
+                thumb_file_id = COALESCE(excluded.thumb_file_id, tracks.thumb_file_id)
         """, (audio.file_unique_id, audio.file_id, title[:200], (audio.performer or "")[:200],
-              int(audio.duration or 0)))
+              int(audio.duration or 0), thumb.file_id if thumb else None))
     return db.execute("SELECT id FROM tracks WHERE file_unique_id = ?",
                       (audio.file_unique_id,)).fetchone()[0]
 
@@ -116,15 +121,18 @@ class PlaylistServer:
     async def playlist(self, request):
         user_id = self.user(request)
         rows = self.db.execute("""
-            SELECT tracks.id, tracks.title, tracks.performer, tracks.duration
+            SELECT tracks.id, tracks.title, tracks.performer, tracks.duration, tracks.thumb_file_id
             FROM playlist JOIN tracks ON tracks.id = playlist.track_id
             WHERE playlist.user_id = ? ORDER BY playlist.added_at, tracks.id
         """, (user_id,)).fetchall()
         expires = int(time.time()) + LINK_LIFETIME
-        tracks = [{
-            "id": track_id, "title": title, "performer": performer, "duration": duration,
-            "src": f"audio/{track_id}?u={user_id}&e={expires}&s={self.sign(user_id, track_id, expires)}",
-        } for track_id, title, performer, duration in rows]
+        tracks = []
+        for track_id, title, performer, duration, thumb in rows:
+            query = f"{track_id}?u={user_id}&e={expires}&s={self.sign(user_id, track_id, expires)}"
+            tracks.append({
+                "id": track_id, "title": title, "performer": performer, "duration": duration,
+                "src": f"audio/{query}", "cover": f"cover/{query}" if thumb else None,
+            })
         return web.json_response({"tracks": tracks})
 
     async def remove(self, request):
@@ -137,7 +145,7 @@ class PlaylistServer:
             self.db.execute("DELETE FROM playlist WHERE user_id = ? AND track_id = ?", (user_id, track_id))
         return web.json_response({"ok": True})
 
-    async def audio(self, request):
+    def check_link(self, request):
         try:
             track_id = int(request.match_info["track"])
             user_id = int(request.query["u"])
@@ -147,6 +155,21 @@ class PlaylistServer:
             raise web.HTTPForbidden() from None
         if expires < time.time() or not hmac.compare_digest(signature, self.sign(user_id, track_id, expires)):
             raise web.HTTPForbidden()
+        return track_id
+
+    async def cover(self, request):
+        track_id = self.check_link(request)
+        row = self.db.execute("SELECT thumb_file_id, file_unique_id FROM tracks WHERE id = ?",
+                              (track_id,)).fetchone()
+        if not row or not row[0]:
+            raise web.HTTPNotFound()
+        path = await self.cached(row[0], row[1], ".jpg")
+        return web.FileResponse(path, headers={
+            "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=604800",
+        })
+
+    async def audio(self, request):
+        track_id = self.check_link(request)
         row = self.db.execute("SELECT file_id, file_unique_id FROM tracks WHERE id = ?",
                               (track_id,)).fetchone()
         if not row:
@@ -156,12 +179,12 @@ class PlaylistServer:
             "Content-Type": "audio/mpeg", "Cache-Control": "private, max-age=86400",
         })
 
-    async def cached(self, file_id, unique_id):
-        path = self.cache / f"{unique_id}.mp3"
+    async def cached(self, file_id, unique_id, suffix=".mp3"):
+        path = self.cache / f"{unique_id}{suffix}"
         if path.exists():
             os.utime(path)
             return path
-        lock = self.locks.setdefault(unique_id, asyncio.Lock())
+        lock = self.locks.setdefault(path.name, asyncio.Lock())
         async with lock:
             if path.exists():
                 return path
@@ -185,12 +208,13 @@ class PlaylistServer:
                 partial.unlink(missing_ok=True)
                 raise web.HTTPBadGateway(text="Не удалось получить трек из Telegram.") from None
             partial.replace(path)
-        self.locks.pop(unique_id, None)
+        self.locks.pop(path.name, None)
         self.trim()
         return path
 
     def trim(self):
-        files = sorted(self.cache.glob("*.mp3"), key=lambda item: item.stat().st_mtime)
+        files = sorted((item for item in self.cache.iterdir() if item.suffix in {".mp3", ".jpg"}),
+                       key=lambda item: item.stat().st_mtime)
         total = sum(item.stat().st_size for item in files)
         for item in files:
             if total <= CACHE_LIMIT:
@@ -204,6 +228,7 @@ class PlaylistServer:
         app.router.add_get("/api/playlist", self.playlist)
         app.router.add_post("/api/remove", self.remove)
         app.router.add_get("/audio/{track}", self.audio)
+        app.router.add_get("/cover/{track}", self.cover)
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
         await web.TCPSite(self.runner, "127.0.0.1", port).start()
