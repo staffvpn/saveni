@@ -1,9 +1,11 @@
 """Check the installed media handlers on the VPS without sending Telegram messages."""
 
 import asyncio
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.request import urlretrieve
+from urllib.error import HTTPError
+from urllib.request import urlopen, urlretrieve
 
 from media import MediaError, fetch, identify, published_music_title, search_songs
 
@@ -55,6 +57,26 @@ async def check_yandex_fallback():
     return f"{title}; {len(tracks)} matching results, full MP3 unavailable"
 
 
+async def check_vk_api():
+    base = "https://api.vk.com/method/"
+    calls = {
+        "users.get": "user_ids=456326545",
+        "audio.getById": "audios=456326545_456241427",
+    }
+
+    def probe(method, query):
+        try:
+            with urlopen(f"{base}{method}?v=5.199&{query}", timeout=10) as response:
+                payload = json.load(response)
+        except HTTPError as error:
+            return f"{method}: HTTP {error.code}"
+        code = payload.get("error", {}).get("error_code")
+        return f"{method}: VK error {code}" if code else f"{method}: response returned"
+
+    results = await asyncio.gather(*(asyncio.to_thread(probe, m, q) for m, q in calls.items()))
+    return "; ".join(results)
+
+
 async def report(label, test):
     try:
         result = await asyncio.wait_for(test, 100)
@@ -81,6 +103,7 @@ async def main():
         ("Instagram Reels", check_file("instagram", "video",
             "https://www.instagram.com/reel/DgXnq0_g5bZ/")),
         ("Shazam", check_shazam()),
+        ("VK API without credentials", check_vk_api()),
         ("VK audio", check_file("vk_music", "audio", "https://vk.ru/audio456326545_456241427")),
         ("Yandex fallback", check_yandex_fallback()),
         ("Yandex Music", check_file("yandex", "audio",
