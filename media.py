@@ -616,7 +616,30 @@ async def published_music_title(url, source):
 
 
 SEARCH_CACHE = {}
-SEARCH_SOURCES = {"youtube": "YouTube", "soundcloud": "SoundCloud", "archive": "Internet Archive"}
+SEARCH_SOURCES = {"yandex": "Яндекс Музыка", "youtube": "YouTube", "soundcloud": "SoundCloud",
+                  "archive": "Internet Archive"}
+
+
+def active_search_sources():
+    """Yandex Music search needs the account token; the other catalogs are public."""
+    return [source for source in SEARCH_SOURCES
+            if source != "yandex" or os.getenv("YANDEX_MUSIC_TOKEN")]
+
+
+async def search_yandex(query):
+    client = ClientAsync(os.getenv("YANDEX_MUSIC_TOKEN"), request=Request(timeout=10))
+    found = await client.search(query, type_="track")
+    tracks = found.tracks.results if found and found.tracks else []
+    entries = []
+    for track in tracks[:10]:
+        if track.available is False or not track.albums:
+            continue
+        entries.append({
+            "title": track.title or "",
+            "artist": ", ".join(artist.name for artist in (track.artists or []) if artist.name),
+            "webpage_url": f"https://music.yandex.ru/album/{track.albums[0].id}/track/{track.id}",
+        })
+    return entries
 
 
 async def search_archive(query):
@@ -658,6 +681,8 @@ async def search_archive(query):
 async def lookup_songs(source, query):
     if source == "archive":
         return await search_archive(query)
+    if source == "yandex":
+        return await search_yandex(query)
     engine = "ytsearch" if source == "youtube" else "scsearch"
     search_query = f"{query} песня music" if source == "youtube" else query
     raw = await run(*ytdlp(), "--flat-playlist", "--dump-single-json",
@@ -711,11 +736,11 @@ async def search_song_updates(query):
     async def lookup(source):
         try:
             entries = await lookup_songs(source, query)
-        except (aiohttp.ClientError, ValueError, TimeoutError):
+        except (aiohttp.ClientError, ValueError, TimeoutError, YandexMusicError):
             return False, []
         return isinstance(entries, list), match_songs(source, entries, terms)
 
-    tasks = [asyncio.create_task(lookup(source)) for source in SEARCH_SOURCES]
+    tasks = [asyncio.create_task(lookup(source)) for source in active_search_sources()]
     results = []
     connected = False
     try:

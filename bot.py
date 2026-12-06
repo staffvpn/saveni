@@ -5,6 +5,7 @@ import re
 import secrets
 import sqlite3
 import time
+from hashlib import sha1
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -13,11 +14,13 @@ import aiohttp
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatMemberStatus, ChatType
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    ChatMemberUpdated, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo,
-    KeyboardButton, ReplyKeyboardMarkup,
+    ChatMemberUpdated, ChosenInlineResult, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
+    InlineQuery, InlineQueryResultArticle, InlineQueryResultCachedAudio, InlineQueryResultsButton,
+    InputMediaAudio, InputMediaPhoto, InputMediaVideo, InputTextMessageContent, KeyboardButton,
+    ReplyKeyboardMarkup,
 )
 
 from media import (
@@ -33,6 +36,8 @@ slots = asyncio.Semaphore(3)
 active = set()
 offers = {}
 admin_input = {}
+inline_offers = {}
+bot_username = "savenibot"
 db = None
 
 HELP = "Как пользоваться"
@@ -44,7 +49,8 @@ ALBUM_PHOTOS = {".jpg", ".jpeg", ".png"}
 
 
 def set_signature(username):
-    global SIGNATURE
+    global SIGNATURE, bot_username
+    bot_username = username
     SIGNATURE = f"Скачано через @{username}\nhttps://t.me/{username}"
 
 MENU = {
@@ -239,14 +245,14 @@ async def show_statistics(message, bot, page=0):
     await message.answer("\n".join(lines), reply_markup=admin_keyboard(rows))
 
 
-async def authorize(message, bot, user_id, notify=True):
-    record_activity(message.chat, user_id)
+async def subscription_state(bot, user_id):
+    """Return (allowed, need, subscribed, missing buttons, check failed)."""
     if user_id in admin_ids:
-        return True
+        return True, 0, 0, [], False
     required_channels = channels()
     need = required_count(len(required_channels))
     if need == 0:
-        return True
+        return True, 0, 0, [], False
     missing = []
     subscribed = 0
     failed = False
@@ -260,19 +266,24 @@ async def authorize(message, bot, user_id, notify=True):
         if is_member(member):
             subscribed += 1
             if subscribed >= need:
-                return True
+                return True, need, subscribed, [], False
         else:
             missing.append([InlineKeyboardButton(text=title, url=url)])
-    if not notify:
-        return False
-    if failed and not missing:
+    return False, need, subscribed, missing, failed and subscribed + len(missing) == 0
+
+
+async def authorize(message, bot, user_id, notify=True):
+    record_activity(message.chat, user_id)
+    allowed, need, subscribed, missing, failed = await subscription_state(bot, user_id)
+    if allowed or not notify:
+        return allowed
+    if failed:
         await message.reply("Сейчас не удаётся проверить подписку. Попробуйте позже.")
         return False
-    left = need - subscribed
-    if need == len(required_channels):
+    if need == len(channels()):
         text = "Подпишитесь на каналы, чтобы пользоваться ботом."
     else:
-        text = f"Чтобы пользоваться ботом, подпишитесь ещё на {left} из этих каналов."
+        text = f"Чтобы пользоваться ботом, подпишитесь ещё на {need - subscribed} из этих каналов."
     missing.append([InlineKeyboardButton(text="Проверить подписку", callback_data="subscription")])
     await message.reply(text, reply_markup=keyboard(missing))
     return False
@@ -461,7 +472,8 @@ async def start(message, bot):
             "Telegram — посты публичных каналов: текст, фото и видео\n"
             "TikTok, Pinterest, VK, X/Twitter, Reddit\n"
             "SoundCloud, Яндекс Музыка, Spotify — треки и альбомы\n\n"
-            "Напишите название песни — найду MP3.\n"
+            "Напишите название песни — найду MP3 на всех площадках.\n"
+            "В любом чате наберите @savenibot и название песни — трек отправится прямо туда.\n"
             "Пришлите голосовое, кружок или видео — узнаю, что за песня.\n\n"
             "Кнопка «Добавить бота в группу» — под полем сообщения.",
             reply_markup=main_keyboard(message.from_user.id),
@@ -712,6 +724,142 @@ async def incoming(message, bot):
     await perform(message, user_id, show_offer)
 
 
+def cached_audio(url):
+    row = db.execute("SELECT file_id FROM audio_cache WHERE url = ?", (url,)).fetchone()
+    return row[0] if row else None
+
+
+def remember_inline(result_id, entry):
+    now = time.monotonic()
+    for key in [key for key, item in inline_offers.items() if item[0] < now]:
+        inline_offers.pop(key, None)
+    if len(inline_offers) >= 2000:
+        inline_offers.pop(next(iter(inline_offers)))
+    inline_offers[result_id] = (now + 1800, *entry)
+
+
+def thumbnail_for(url, source):
+    if source == "youtube":
+        video = re.search(r"[?&]v=([a-zA-Z0-9_-]{11})", url)
+        if video:
+            return f"https://i.ytimg.com/vi/{video[1]}/default.jpg"
+    return None
+
+
+@router.inline_query()
+async def inline_search(query: InlineQuery, bot):
+    """Typing @bot <song> in any chat lists tracks from every catalog."""
+    text = " ".join(query.query.split())
+    if len(text) < 2:
+        await query.answer([], cache_time=5, is_personal=True, button=InlineQueryResultsButton(
+            text="Напишите название песни или исполнителя", start_parameter="inline"))
+        return
+    allowed, *_ = await subscription_state(bot, query.from_user.id)
+    if not allowed:
+        await query.answer([], cache_time=5, is_personal=True, button=InlineQueryResultsButton(
+            text="Подпишитесь на каналы, чтобы искать музыку", start_parameter="subscribe"))
+        return
+    tracks = []
+    try:
+        async with asyncio.timeout(8):
+            async for tracks in search_song_updates(text):
+                pass
+    except (TimeoutError, MediaError):
+        pass
+    results = []
+    for url, source, title, artist in tracks[:20]:
+        result_id = sha1(url.encode()).hexdigest()[:32]
+        file_id = cached_audio(url)
+        if file_id:
+            results.append(InlineQueryResultCachedAudio(
+                id=result_id, audio_file_id=file_id, caption=SIGNATURE))
+            continue
+        remember_inline(result_id, (url, source, title, artist))
+        name = f"{artist} — {title}" if artist and artist.casefold() not in title.casefold() else title
+        results.append(InlineQueryResultArticle(
+            id=result_id, title=title[:120],
+            description=" · ".join(filter(None, [artist[:80], SEARCH_SOURCES.get(source, source)])),
+            thumbnail_url=thumbnail_for(url, source),
+            input_message_content=InputTextMessageContent(message_text=f"Загружаю: {name[:200]}"),
+            reply_markup=keyboard([[InlineKeyboardButton(text="Загрузка...", callback_data="inline_wait")]]),
+        ))
+    if not results:
+        await query.answer([], cache_time=30, is_personal=True, button=InlineQueryResultsButton(
+            text="Ничего не нашлось. Уточните название", start_parameter="inline"))
+        return
+    await query.answer(results, cache_time=120, is_personal=True)
+
+
+@router.callback_query(F.data == "inline_wait")
+async def inline_wait(query):
+    await query.answer("Трек загружается, подождите несколько секунд.")
+
+
+@router.chosen_inline_result()
+async def deliver_inline(chosen: ChosenInlineResult, bot):
+    entry = inline_offers.get(chosen.result_id)
+    if not entry or not chosen.inline_message_id:
+        return
+    _, url, source, title, artist = entry
+    message_id = chosen.inline_message_id
+    user_id = chosen.from_user.id
+
+    async def fail(text):
+        try:
+            await bot.edit_message_text(inline_message_id=message_id, text=text)
+        except TelegramAPIError:
+            pass
+
+    allowed, *_ = await subscription_state(bot, user_id)
+    if not allowed:
+        await fail(f"Подпишитесь на каналы в @{bot_username}, чтобы скачивать музыку.")
+        return
+    file_id = None
+    try:
+        async with slots, asyncio.timeout(300):
+            with TemporaryDirectory(prefix="saveni-") as directory:
+                files, _ = await fetch(url, source, Path(directory), "audio")
+                track = next((path for path in files if path.suffix.lower() == ".mp3"), None)
+                if track is None:
+                    raise MediaError("Не удалось скачать MP3 для этой записи. Выберите другую версию.")
+                # An inline message can only take an already uploaded file, so the track
+                # goes through the user's chat with the bot first and is removed right away.
+                try:
+                    sent = await bot.send_audio(
+                        user_id, FSInputFile(track), title=title[:64] or None,
+                        performer=artist[:64] or None, disable_notification=True,
+                    )
+                except TelegramForbiddenError:
+                    await fail(f"Откройте @{bot_username} и нажмите «Старт», затем выберите трек ещё раз.")
+                    record_request("inline", False)
+                    return
+                file_id = sent.audio.file_id
+                try:
+                    await bot.delete_message(user_id, sent.message_id)
+                except TelegramAPIError:
+                    pass
+    except MediaError as error:
+        await fail(str(error))
+    except TimeoutError:
+        await fail("Источник слишком долго отвечает. Попробуйте другую версию.")
+    except Exception as error:
+        logging.warning("Inline delivery failed: %s", type(error).__name__)
+        await fail("Не удалось загрузить трек. Попробуйте другую версию.")
+    if file_id is None:
+        record_request("inline", False)
+        return
+    with db:
+        db.execute("INSERT OR REPLACE INTO audio_cache VALUES (?, ?)", (url, file_id))
+    try:
+        await bot.edit_message_media(inline_message_id=message_id,
+                                     media=InputMediaAudio(media=file_id, caption=SIGNATURE))
+    except TelegramAPIError:
+        await fail("Трек скачан, но Telegram не дал заменить сообщение. Выберите его ещё раз.")
+        record_request("inline", False)
+        return
+    record_request("inline", True)
+
+
 class EnvironmentSession(AiohttpSession):
     """Use the host's HTTP proxy and certificate trust when configured."""
 
@@ -738,6 +886,7 @@ async def main():
     with sqlite3.connect(data / "settings.sqlite3") as db:
         db.execute("CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL)")
         init_statistics(db)
+        db.execute("CREATE TABLE IF NOT EXISTS audio_cache (url TEXT PRIMARY KEY, file_id TEXT NOT NULL)")
         async with Bot(token, session=EnvironmentSession()) as bot:
             me = await bot.me()
             if me.username:
