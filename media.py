@@ -315,6 +315,8 @@ async def fetch(url, source, directory, action):
         return images, ""
     if source == "spotify":
         return await spotify_tracks(url, directory), ""
+    if source == "yandex" and action == "thumbnail":
+        return await download_yandex_cover(url, directory), ""
     if source == "yandex" and (token := os.getenv("YANDEX_MUSIC_TOKEN")):
         return await download_yandex(url, directory, token), ""
     if source in GALLERIES:
@@ -366,21 +368,53 @@ async def vk_music(url, directory):
     return await download_ytdlp(url, directory, audio=True, playlist=True)
 
 
+async def yandex_public_info(url):
+    path = urlsplit(url).path
+    if not re.fullmatch(r"/(?:album/\d+/)?track/\d+/?", path):
+        return {}
+    try:
+        async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=7)) as session:
+            async with session.post("https://ymload.ru/api/landing/preview",
+                                    json={"url": f"https://music.yandex.ru{path}"}) as response:
+                response.raise_for_status()
+                data = await response.json(content_type=None)
+    except (aiohttp.ClientError, TimeoutError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and data.get("kind") == "track" else {}
+
+
+async def download_yandex_cover(url, directory):
+    metadata = await yandex_public_info(url)
+    cover = metadata.get("cover")
+    if not isinstance(cover, str):
+        raise MediaError("Обложка этой записи недоступна.")
+    parsed = urlsplit(cover)
+    if parsed.scheme != "https" or parsed.netloc != "music-avatars.music.yandex.net":
+        raise MediaError("Обложка этой записи недоступна.")
+    try:
+        async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.get(cover, allow_redirects=False) as response:
+                extensions = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+                extension = extensions.get(response.content_type)
+                if response.status != 200 or not extension:
+                    raise MediaError("Яндекс не отдал обложку записи.")
+                data = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    data.extend(chunk)
+                    if len(data) > 5 * 1024 * 1024:
+                        raise MediaError("Файл обложки слишком большой.")
+    except (aiohttp.ClientError, TimeoutError) as error:
+        raise MediaError("Не удалось загрузить обложку записи.") from error
+    if not data or len(data) > 5 * 1024 * 1024:
+        raise MediaError("Файл обложки недоступен.")
+    path = directory / f"cover{extension}"
+    path.write_bytes(data)
+    return [path]
+
+
 async def published_music_title(url, source):
     if source == "yandex":
-        path = urlsplit(url).path
-        if not re.fullmatch(r"/(?:album/\d+/)?track/\d+/?", path):
-            return None
-        try:
-            async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=7)) as session:
-                async with session.post("https://ymload.ru/api/landing/preview",
-                                        json={"url": f"https://music.yandex.ru{path}"}) as response:
-                    response.raise_for_status()
-                    data = await response.json(content_type=None)
-        except (aiohttp.ClientError, TimeoutError, ValueError):
-            return None
-        if not isinstance(data, dict) or data.get("kind") != "track":
-            return None
+        data = await yandex_public_info(url)
         title, artist = data.get("title"), data.get("artist")
         if isinstance(title, str) and title.strip() and isinstance(artist, str) and artist.strip():
             first_artist = artist.split(",", 1)[0].strip()

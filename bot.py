@@ -517,6 +517,8 @@ async def incoming(message, bot):
             choices = list(MENU[menu])
             if source == "youtube":
                 choices.extend([("📝 Текст", "text"), ("🖼 Обложка", "thumbnail")])
+            elif source == "yandex" and "/track/" in url:
+                choices.append(("🖼 Обложка", "thumbnail"))
             available = {action for _, action in choices}
         code = register_offer(message, user_id, {action: (url, source, action) for action in available})
         buttons = [InlineKeyboardButton(text=label, callback_data=f"media:{code}:{action}")

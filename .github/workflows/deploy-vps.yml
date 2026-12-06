@@ -181,8 +181,18 @@ jobs:
           runuser -u saveni -- .venv/bin/python -u - <<'CHECK'
           import asyncio
           import time
-          from media import search_song_updates
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from media import MediaError, fetch, search_song_updates
           async def main():
+              with TemporaryDirectory() as work:
+                  try:
+                      images, _ = await fetch("https://music.yandex.ru/album/20446342/track/97578203",
+                                               "yandex", Path(work), "thumbnail")
+                  except MediaError as error:
+                      print(f"Yandex cover unavailable: {error}")
+                  else:
+                      print(f"Yandex cover verified: {images[0].stat().st_size} bytes")
               started = time.monotonic()
               async for tracks in search_song_updates("малина"):
                   print(f"{time.monotonic()-started:.1f}s: {len(tracks)} tracks")
