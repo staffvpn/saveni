@@ -37,6 +37,7 @@ MUSIC = {"soundcloud", "spotify", "yandex", "vk_music", "archive"}
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
 MAX_UPLOAD = 49 * 1024 * 1024
 MAX_ITEMS = 25
+PLAYLIST_LIMIT = 100
 URL = re.compile(r'https?://[^\s<>"\']+', re.IGNORECASE)
 
 
@@ -857,6 +858,10 @@ async def best_matches(query, limit=3):
 
 def is_collection(url, source):
     path = urlsplit(url).path
+    if source == "spotify":
+        return "/track/" not in path
+    if source == "youtube":
+        return path.rstrip("/") == "/playlist"
     if source == "soundcloud":
         return "/sets/" in path
     if source == "yandex":
@@ -864,6 +869,74 @@ def is_collection(url, source):
     if source == "vk_music":
         return "playlist" in url or "/album/" in path
     return source == "archive"
+
+
+async def collection_items(url, source):
+    """List a playlist or album as (kind, value, label): kind is "url" or "query"."""
+    if source == "spotify":
+        return [("query", title, title) for title in await spotify_titles(url)][:PLAYLIST_LIMIT]
+    token = os.getenv("YANDEX_MUSIC_TOKEN")
+    album = re.fullmatch(r"/album/(\d+)/?", urlsplit(url).path)
+    if source == "yandex" and token and album:
+        client = ClientAsync(token, request=Request(timeout=15))
+        try:
+            found = await client.albums_with_tracks(album[1])
+        except YandexMusicError as error:
+            raise MediaError("Яндекс Музыка не отдала список треков альбома.") from error
+        tracks = [track for volume in (found.volumes or []) for track in volume] if found else []
+        return [("url", f"https://music.yandex.ru/album/{album[1]}/track/{track.id}",
+                 " ".join(filter(None, [", ".join(a.name for a in (track.artists or []) if a.name), track.title])))
+                for track in tracks if track.available is not False][:PLAYLIST_LIMIT]
+    raw = await run(*ytdlp(), "--flat-playlist", "--yes-playlist", "--playlist-end", str(PLAYLIST_LIMIT),
+                    "--dump-single-json", "--", url, timeout=60, allow_failure=True)
+    try:
+        catalog = json.loads(raw)
+    except ValueError:
+        raise MediaError("Не удалось открыть плейлист. Проверьте, что он доступен всем.") from None
+    items = []
+    for entry in catalog.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        link = entry.get("webpage_url") or entry.get("url") or ""
+        if source == "youtube" and re.fullmatch(r"[a-zA-Z0-9_-]{11}", str(entry.get("id", ""))):
+            link = f"https://www.youtube.com/watch?v={entry['id']}"
+        if not isinstance(link, str) or not link.startswith("https://"):
+            continue
+        artist = entry.get("artist") or entry.get("uploader") or ""
+        label = " ".join(filter(None, [str(artist) if source != "youtube" else "", entry.get("title") or ""]))
+        items.append(("url", link, label.strip()))
+    return items[:PLAYLIST_LIMIT]
+
+
+async def collection_track(item, source, directory):
+    """Download one playlist entry as MP3; fall back to the closest match by title."""
+    kind, value, label = item
+    if kind == "url":
+        item_source = find_link(value)[1] if find_link(value) else source
+        try:
+            files, _ = await fetch(value, item_source, directory, "audio")
+            mp3 = [path for path in files if path.suffix.lower() == ".mp3"]
+            if mp3:
+                return mp3[0]
+        except (MediaError, TimeoutError):
+            pass
+    if not label:
+        return None
+    try:
+        candidates = await best_matches(label, 2)
+    except MediaError:
+        return None
+    for index, (link, link_source, _, _) in enumerate(candidates):
+        folder = directory / f"alt-{index}"
+        folder.mkdir(exist_ok=True)
+        try:
+            files, _ = await fetch(link, link_source, folder, "audio")
+        except (MediaError, TimeoutError):
+            continue
+        mp3 = [path for path in files if path.suffix.lower() == ".mp3"]
+        if mp3:
+            return mp3[0]
+    return None
 
 
 async def search_songs(query):
@@ -903,7 +976,7 @@ async def spotify_embed_titles(session, kind, identifier):
         if isinstance(track, dict) and isinstance(track.get("title"), str) and track["title"].strip():
             artists = track.get("subtitle") if isinstance(track.get("subtitle"), str) else ""
             titles.append(f"{artists} {track['title']}".strip())
-    return titles[:MAX_ITEMS]
+    return titles[:PLAYLIST_LIMIT]
 
 
 async def spotify_api_titles(session, kind, identifier):
@@ -922,12 +995,12 @@ async def spotify_api_titles(session, kind, identifier):
     resource = "tracks" if kind == "album" else "items"
     async with session.get(f"https://api.spotify.com/v1/{segment}/{identifier}/{resource}",
                            headers={"Authorization": f"Bearer {token}"},
-                           params={"limit": MAX_ITEMS}) as response:
+                           params={"limit": 50}) as response:
         if response.status != 200:
             return []
         catalog = await response.json()
     titles = []
-    for entry in catalog.get("items", [])[:MAX_ITEMS]:
+    for entry in catalog.get("items", []):
         track = entry if kind == "album" else entry.get("item") or entry.get("track")
         if track and track.get("name"):
             artists = ", ".join(artist["name"] for artist in track.get("artists", []))

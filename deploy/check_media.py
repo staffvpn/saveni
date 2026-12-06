@@ -101,6 +101,20 @@ async def check_spotify():
     return "; ".join(results)
 
 
+async def check_playlists():
+    from media import collection_items
+    results = []
+    for source, url in (("spotify", "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"),
+                        ("youtube", "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"),
+                        ("soundcloud", "https://soundcloud.com/soundcloud-hustle/sets/drill-trap-hits")):
+        try:
+            items = await collection_items(url, source)
+            results.append(f"{source} {len(items)}: {items[0][2] if items else '-'}")
+        except MediaError as error:
+            results.append(f"{source} error: {error}")
+    return "; ".join(results)
+
+
 async def main():
     youtube = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
     checks = [
@@ -114,6 +128,7 @@ async def main():
         ("Instagram Reels", check_file("instagram", "video",
             "https://www.instagram.com/reel/DgXnq0_g5bZ/")),
         ("Spotify without keys", check_spotify()),
+        ("Playlists", check_playlists()),
         ("Shazam", check_shazam()),
         ("VK API without credentials", check_vk_api()),
         ("VK audio", check_file("vk_music", "audio", "https://vk.ru/audio456326545_456241427")),

@@ -28,7 +28,7 @@ from webapp import (
 )
 from media import (
     audio_cover, GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
-    best_matches, find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
+    best_matches, collection_items, collection_track, is_collection, find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
     search_song_updates, SEARCH_SOURCES,
 )
 
@@ -41,6 +41,7 @@ active = set()
 offers = {}
 admin_input = {}
 inline_offers = {}
+collections = {}
 bot_username = "savenibot"
 db = None
 
@@ -416,7 +417,91 @@ async def show_song_choices(message, user_id, text, prompt="Выберите з�
             menu_message = await message.reply(prompt, reply_markup=markup)
 
 
+async def deliver_collection(message, user_id, url, source):
+    """Playlists and albums: tracks go out one by one with a live counter and a stop button."""
+    key = (user_id, "collection")
+    if key in active:
+        await message.reply("Уже скачиваю плейлист. Дождитесь окончания или остановите его.")
+        return
+    active.add(key)
+    limit = 100 if message.chat.type == ChatType.PRIVATE else 10
+    code = secrets.token_hex(6)
+    collections[code] = {"user": user_id, "stop": False}
+    stop = keyboard([[InlineKeyboardButton(text="Остановить", callback_data=f"stop:{code}")]])
+    status = await message.reply("Собираю список треков...")
+    sent = failed = 0
+    items = []
+
+    async def show(text, markup=None):
+        try:
+            await status.edit_text(text, reply_markup=markup)
+        except TelegramAPIError:
+            pass
+
+    try:
+        try:
+            async with asyncio.timeout(90):
+                items = (await collection_items(url, source))[:limit]
+        except TimeoutError:
+            raise MediaError("Площадка слишком долго отдаёт список треков. Попробуйте позже.") from None
+        if not items:
+            raise MediaError("В плейлисте не нашлось треков.")
+        for number, item in enumerate(items, start=1):
+            if collections[code]["stop"]:
+                break
+            if number == 1 or number % 3 == 0:
+                await show(f"Плейлист: трек {number} из {len(items)}. Отправлено: {sent}.", stop)
+            async with slots:
+                with TemporaryDirectory(prefix="saveni-") as directory:
+                    try:
+                        async with asyncio.timeout(180):
+                            track = await collection_track(item, source, Path(directory))
+                    except (MediaError, TimeoutError):
+                        track = None
+                    if track is None:
+                        failed += 1
+                        continue
+                    try:
+                        await send_file(message, track)
+                        sent += 1
+                    except TelegramAPIError:
+                        failed += 1
+        summary = f"Готово: отправлено {sent} из {len(items)}."
+        if failed:
+            summary += f" Не нашлось: {failed}."
+        if collections[code]["stop"]:
+            summary = f"Остановлено. Отправлено {sent} из {len(items)}."
+        if message.chat.type != ChatType.PRIVATE and len(items) == limit:
+            summary += " В группах отправляю до 10 треков, весь плейлист — в личке с ботом."
+        await show(summary)
+    except MediaError as error:
+        await show(str(error))
+    except Exception as error:
+        logging.warning("Collection failed: %s", type(error).__name__)
+        await show(f"Плейлист прервался. Отправлено {sent} треков.")
+    finally:
+        active.discard(key)
+        collections.pop(code, None)
+        record_request("vk" if source.startswith("vk") else source, sent > 0)
+
+
+@router.callback_query(F.data.startswith("stop:"))
+async def stop_collection(query):
+    job = collections.get(query.data.removeprefix("stop:"))
+    if not job:
+        await query.answer("Загрузка уже завершена.")
+        return
+    if job["user"] != query.from_user.id:
+        await query.answer("Остановить может тот, кто прислал плейлист.", show_alert=True)
+        return
+    job["stop"] = True
+    await query.answer("Останавливаю после текущего трека.")
+
+
 async def process_link(message, user_id, url, source, action):
+    if action == "audio" and is_collection(url, source):
+        await deliver_collection(message, user_id, url, source)
+        return
     async def job(directory):
         fallback = action == "audio" and source in {"vk_music", "yandex"}
         try:
@@ -718,6 +803,9 @@ async def incoming(message, bot):
         await perform(message, user_id, search, "search")
         return
     url, source = found
+    if source in MUSIC | {"youtube"} and is_collection(url, source):
+        await deliver_collection(message, user_id, url, source)
+        return
     if not private:
         await process_link(message, user_id, url, source, group_action(source))
         return
