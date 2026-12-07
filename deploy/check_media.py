@@ -129,6 +129,14 @@ async def youtube_diag():
     from media import ytdlp
     version = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"], capture_output=True, text=True).stdout.strip()
     node = subprocess.run(["node", "--version"], capture_output=True, text=True).stdout.strip()
+    from media import js_runtime
+    runtime = js_runtime()
+    deno = Path(sys.executable).with_name("deno")
+    try:
+        deno_version = subprocess.run([str(deno), "--version"], capture_output=True, text=True, timeout=20).stdout.split("\n")[0]
+    except OSError as error:
+        deno_version = f"none ({error.__class__.__name__})"
+    node = f"{node}; runtime {runtime}; venv deno {deno.exists()} {deno_version}; exe {sys.executable}"
     result = subprocess.run([*ytdlp()[:-1], "-v", "-f", "bestaudio", "-g", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
                             capture_output=True, text=True, timeout=90)
     tail = [line for line in result.stderr.splitlines() if "ERROR" in line or "WARNING" in line or "n challenge" in line.lower()][-6:]
