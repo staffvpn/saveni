@@ -522,13 +522,17 @@ function prefetchNext() {
 /* ---------- track menu ---------- */
 function menu(t) {
   const from = selectedAlbum;
-  openSheet(t.title).append(
+  const body = openSheet(t.title);
+  body.append(
     button("Играть следующим", "choice", () => { closeSheet(); playNext(t); }),
-    button("Куда добавить трек", "choice", () => chooseAlbum(t)),
-    button(from ? "Убрать из альбома" : "Убрать из плейлиста", "choice danger", () => {
-      closeSheet(); remove(t, from);
-    }),
+    button("Добавить в альбом", "choice", () => chooseAlbum(t)),
   );
+  if (from && !mainIds.includes(t.id)) {
+    body.append(button("Добавить в «Мой плейлист»", "choice", () => addToCollection(0, [t.id])));
+  }
+  body.append(button(from ? "Убрать из альбома" : "Убрать из плейлиста", "choice danger", () => {
+    closeSheet(); remove(t, from);
+  }));
 }
 
 function playNext(t) {
@@ -565,29 +569,28 @@ function createAlbum(trackId) {
   input.focus();
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (submit.disabled) return;
     submit.disabled = true;
     try {
-      const album = await post("api/albums", { title: input.value.trim() });
+      const album = await post("api/albums", { title: input.value.trim(), track_id: trackId });
       closeSheet();
       albums.push(album);
       selectCollection(album.id);
-      if (trackId) await addToCollection(album.id, [trackId]);
-      else await refresh();
+      await refresh();
+      if (trackId) toast("Трек добавлен в новый альбом");
     } catch { submit.disabled = false; toast("Не получилось создать альбом"); }
   });
 }
 
 function chooseAlbum(track) {
-  const body = openSheet("Куда добавить трек?");
-  const destinations = [...albums];
-  if (selectedAlbum) destinations.unshift({ id: 0, title: "Мой плейлист", track_ids: mainIds });
-  destinations.forEach(({ id, title, track_ids }) => {
+  const body = openSheet("Добавить в альбом");
+  albums.forEach(({ id, title, track_ids }) => {
     const added = track_ids.includes(track.id);
     const item = button(added ? `${title} ✓` : title, "choice", () => addToCollection(id, [track.id]));
     item.disabled = added;
     body.append(item);
   });
-  body.append(button("+ Создать альбом", "choice", () => createAlbum(track.id)));
+  body.append(button("+ Добавить в новый альбом", "choice", () => createAlbum(track.id)));
 }
 
 function pickTracks() {

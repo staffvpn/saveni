@@ -206,6 +206,14 @@ class PlaylistServer:
                                             (user_id, album_id)).fetchone():
             raise web.HTTPNotFound()
 
+    def require_tracks(self, user_id, track_ids):
+        if not isinstance(track_ids, list) or not track_ids or not all(valid_id(item) for item in track_ids):
+            raise web.HTTPBadRequest()
+        available = {track_id for track_id, in self.db.execute(
+            f"SELECT track_id FROM ({USER_COLLECTIONS})", (user_id, user_id))}
+        if not set(track_ids) <= available:
+            raise web.HTTPNotFound()
+
     async def create_album(self, request):
         user_id = self.user(request)
         body = await json_object(request)
@@ -213,9 +221,14 @@ class PlaylistServer:
         if not isinstance(title, str) or len(title) > 64:
             raise web.HTTPBadRequest()
         title = " ".join(title.split()) or "Новый альбом"
+        track_ids = [body["track_id"]] if "track_id" in body else []
+        if track_ids:
+            self.require_tracks(user_id, track_ids)
         with self.db:
-            row = self.db.execute("INSERT INTO albums (user_id, title) VALUES (?, ?)", (user_id, title))
-        return web.json_response({"id": row.lastrowid, "title": title, "track_ids": []}, status=201)
+            album_id = self.db.execute("INSERT INTO albums (user_id, title) VALUES (?, ?)", (user_id, title)).lastrowid
+            if track_ids:
+                self.db.execute("INSERT INTO album_tracks VALUES (?, ?, ?)", (album_id, track_ids[0], int(time.time())))
+        return web.json_response({"id": album_id, "title": title, "track_ids": track_ids}, status=201)
 
     async def add_tracks(self, request):
         user_id = self.user(request)
@@ -223,12 +236,7 @@ class PlaylistServer:
         album_id = body.get("album_id")
         self.require_album(user_id, album_id)
         track_ids = body.get("track_ids")
-        if not isinstance(track_ids, list) or not track_ids or not all(valid_id(item) for item in track_ids):
-            raise web.HTTPBadRequest()
-        available = {track_id for track_id, in self.db.execute(
-            f"SELECT track_id FROM ({USER_COLLECTIONS})", (user_id, user_id))}
-        if not set(track_ids) <= available:
-            raise web.HTTPNotFound()
+        self.require_tracks(user_id, track_ids)
         now = int(time.time())
         with self.db:
             if album_id:
