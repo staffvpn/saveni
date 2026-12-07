@@ -311,6 +311,7 @@ jobs:
           from pathlib import Path
           from tempfile import TemporaryDirectory
           from urllib.request import Request, urlopen
+          from deploy.check_media import check_shazam
           from media import MediaError, fetch, fetch_song, search_song_updates, search_songs
           def audio_duration(file):
               return float(subprocess.check_output(
@@ -379,6 +380,7 @@ jobs:
                       print(f"Hitmos {path}: {error}")
 
           async def main():
+              print(f"Shazam download verified: {await check_shazam()}")
               with TemporaryDirectory() as work:
                   try:
                       images, _ = await fetch("https://music.yandex.ru/album/20446342/track/97578203",

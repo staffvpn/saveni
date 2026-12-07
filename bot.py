@@ -30,7 +30,7 @@ from webapp import (
 from media import (
     audio_cover, GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
     best_matches, collection_items, collection_track, is_collection, find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
-    fetch_song, search_song_updates, SEARCH_SOURCES,
+    fetch_recognized_track, fetch_song, search_song_updates, SEARCH_SOURCES,
 )
 
 router = Router()
@@ -370,13 +370,19 @@ async def send_files(message, files):
         await send_file(message, path)
 
 
-async def send_track_result(message, sample, directory):
+async def send_track_result(message, user_id, sample, directory):
     track = await identify(sample, audd_token, directory)
-    if track:
-        await message.reply(f"{track}\n\n{SIGNATURE}")
-    else:
+    if not track:
         await message.reply("Не удалось узнать трек по этому фрагменту.")
-    return bool(track)
+        return False
+    code = register_offer(message, user_id, {"recognized_mp3": track, "recognized_save": track})
+    markup = keyboard([[
+        InlineKeyboardButton(text="Скачать MP3", callback_data=f"media:{code}:recognized_mp3"),
+        InlineKeyboardButton(text="В плейлист", callback_data=f"media:{code}:recognized_save"),
+    ]])
+    text = "\n".join(filter(None, (track.name, track.url)))
+    await message.reply(f"{text}\n\n{SIGNATURE}", reply_markup=markup)
+    return True
 
 
 async def perform(message, user_id, job, source=None):
@@ -442,6 +448,61 @@ async def deliver_song(message, user_id, selected, alternatives):
         remember_audio(sent.audio.file_id, url, actual_url)
 
     await perform(message, user_id, job, "vk" if source.startswith("vk") else source)
+
+
+async def deliver_recognized_track(message, bot, user_id, track, *, to_playlist):
+    cache_key = f"recognized:{track.url or track.name.casefold()}"
+
+    async def confirm(track_id):
+        added = add_to_playlist(db, user_id, track_id)
+        await message.reply("Добавлено в «Мой плейлист»." if added else "Этот трек уже в плейлисте.")
+
+    async def job(directory):
+        file_id = cached_audio(cache_key)
+        if file_id and to_playlist:
+            track_id = track_by_file(db, file_id)
+            if track_id:
+                await confirm(track_id)
+                return
+        elif file_id:
+            try:
+                await message.reply_audio(file_id, caption=SIGNATURE, reply_markup=playlist_markup())
+            except TelegramBadRequest:
+                logging.info("Cached recognized audio rejected by Telegram, reloading")
+            else:
+                count_files(1)
+                return
+
+        path, actual_url = await fetch_recognized_track(track, directory)
+        fits_playlist = path.stat().st_size <= TELEGRAM_DOWNLOAD_LIMIT
+        if to_playlist and not fits_playlist:
+            raise MediaError("Файл больше 20 МБ. Его можно скачать кнопкой «Скачать MP3».")
+        cover = await audio_cover(path)
+        metadata = {"title": track.title[:64], "performer": track.artist[:64] or None,
+                    "thumbnail": FSInputFile(cover) if cover else None}
+        if to_playlist:
+            try:
+                sent = await bot.send_audio(user_id, FSInputFile(path), disable_notification=True, **metadata)
+            except TelegramForbiddenError:
+                raise MediaError(f"Откройте @{bot_username} в личном чате и нажмите «Старт».") from None
+            try:
+                track_id = save_track(db, sent.audio)
+                remember_audio(sent.audio.file_id, cache_key)
+                await confirm(track_id)
+            finally:
+                try:
+                    await bot.delete_message(user_id, sent.message_id)
+                except TelegramAPIError:
+                    pass
+        else:
+            sent = await message.reply_audio(FSInputFile(path), caption=SIGNATURE,
+                                             reply_markup=playlist_markup() if fits_playlist else None, **metadata)
+            if fits_playlist:
+                save_track(db, sent.audio)
+                remember_audio(sent.audio.file_id, cache_key, actual_url)
+            count_files(1)
+
+    await perform(message, user_id, job, "recognition")
 
 
 async def deliver_collection(message, user_id, url, source):
@@ -566,7 +627,7 @@ async def process_link(message, user_id, url, source, action):
                                  "выберите качество ниже или скачайте звук.")
             raise MediaError("Не удалось получить файл выбранного типа из этой публикации.")
         if action == "recognize":
-            return await send_track_result(message, files[0], directory)
+            return await send_track_result(message, user_id, files[0], directory)
         await send_files(message, files)
         for offset in range(0, len(description), 3500):
             await message.reply(f"{description[offset:offset + 3500]}\n\n{SIGNATURE}")
@@ -612,7 +673,7 @@ async def start(message, bot):
             "SoundCloud, Яндекс Музыка, Spotify — треки и альбомы\n\n"
             "Напишите название песни — найду MP3 на всех площадках.\n"
             "В любом чате наберите @savenibot и название песни — трек отправится прямо туда.\n"
-            "Пришлите голосовое, кружок или видео — узнаю, что за песня.\n"
+            "Пришлите голосовое, кружок или видео — узнаю трек. Его можно скачать или добавить в плейлист.\n"
             "Перешлите аудио из Telegram и нажмите «В плейлист».\n\n"
             "Кнопка «Добавить бота в группу» — под полем сообщения.",
             reply_markup=main_keyboard(message.from_user.id),
@@ -789,6 +850,10 @@ async def choose(query, bot):
         return
     await query.answer()
     if await authorize(query.message, bot, user_id):
+        if action in {"recognized_mp3", "recognized_save"}:
+            await deliver_recognized_track(query.message, bot, user_id, actions[action],
+                                           to_playlist=action == "recognized_save")
+            return
         if action.startswith("song"):
             await deliver_song(query.message, user_id, actions[action], tuple(actions.values()))
             return
@@ -829,7 +894,7 @@ async def recognize_message(message, bot):
     async def job(directory):
         sample = directory / "sample"
         await bot.download(media, destination=sample)
-        return await send_track_result(message, sample, directory)
+        return await send_track_result(message, message.from_user.id, sample, directory)
     await perform(message, message.from_user.id, job, "recognition")
 
 

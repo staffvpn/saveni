@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from urllib.request import urlopen, urlretrieve
 
-from media import MediaError, fetch, identify, published_music_title, search_songs
+from media import MediaError, fetch, fetch_recognized_track, identify, published_music_title, search_songs
 
 
 async def check_file(source, action, url):
@@ -38,9 +39,15 @@ async def check_shazam():
             "https://raw.githubusercontent.com/shazamio/ShazamIO/master/examples/data/Gloria.ogg",
             sample)
         track = await identify(sample, None, directory)
-        if not track or "Gloria Gaynor — I Will Survive" not in track:
+        if not track or track.name != "Gloria Gaynor — I Will Survive":
             raise MediaError("контрольный трек не распознан")
-        return "Gloria Gaynor — I Will Survive"
+        file, _ = await fetch_recognized_track(track, directory)
+        duration = float(await asyncio.to_thread(subprocess.check_output,
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(file)], text=True))
+        if file.suffix != ".mp3" or duration < 150 or file.stat().st_size > 20 * 1024 * 1024:
+            raise MediaError("не получен полный MP3 для плеера")
+        return f"{track.name}; full MP3 {duration:.1f}s"
 
 
 async def check_yandex_fallback():

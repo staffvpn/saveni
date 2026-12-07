@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import time
+from dataclasses import dataclass
 from html import unescape
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
@@ -1065,6 +1066,30 @@ def recording_key(title, artist):
     return tuple(" ".join(re.findall(r"[^\W_]+", part.casefold())) for part in (artist, track))
 
 
+@dataclass(frozen=True)
+class RecognizedTrack:
+    title: str
+    artist: str = ""
+    url: str = ""
+
+    @property
+    def name(self):
+        return " — ".join(filter(None, (self.artist, self.title)))
+
+
+async def fetch_recognized_track(track, directory):
+    key = recording_key(track.title, track.artist)
+    candidates = await best_matches(f"{track.artist} {track.title}".strip(), limit=32)
+    exact = []
+    for url, source, title, artist in candidates:
+        candidate = recording_key(title, artist)
+        if candidate == key or recording_key(title, "") == key or not key[0] and candidate[1] == key[1]:
+            exact.append((url, source, track.title, track.artist))
+    if not exact:
+        raise MediaError("Не нашёл доступную копию распознанной записи.")
+    return await fetch_song(exact[0], directory, exact[1:])
+
+
 async def fetch_song(selected, directory, alternatives=()):
     """Try another publication of the chosen recording when its source fails."""
     url, source, title, artist = selected
@@ -1355,12 +1380,9 @@ async def identify(sample, token, directory):
     if payload.get("status") != "success":
         raise MediaError("Сервис распознавания временно недоступен.")
     track = payload.get("result")
-    if not track:
+    if not track or not track.get("title"):
         return None
-    return "\n".join(filter(None, [f"{track.get('artist', '')} — {track.get('title', '')}",
-                                  track.get("song_link")]))
-
-
+    return RecognizedTrack(track["title"], track.get("artist") or "", track.get("song_link") or "")
 
 async def identify_with_shazam(clip):
     proxy = None if proxy_bypass("amp.shazam.com") else getproxies().get("https")
@@ -1372,5 +1394,4 @@ async def identify_with_shazam(clip):
     track = result.get("track")
     if not track or not track.get("title"):
         return None
-    name = " — ".join(filter(None, [track.get("subtitle"), track["title"]]))
-    return "\n".join(filter(None, [name, track.get("url")]))
+    return RecognizedTrack(track["title"], track.get("subtitle") or "", track.get("url") or "")
