@@ -140,6 +140,14 @@ async def youtube_diag():
     result = subprocess.run([*ytdlp()[:-1], "-v", "-f", "bestaudio", "-g", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
                             capture_output=True, text=True, timeout=90)
     tail = [line for line in result.stderr.splitlines() if "ERROR" in line or "WARNING" in line or "n challenge" in line.lower()][-6:]
+    import tempfile
+    with tempfile.TemporaryDirectory() as work:
+        download = subprocess.run([*ytdlp()[:-1], "-f", "bestaudio", "-o", f"{work}/a.%(ext)s",
+                                   "https://www.youtube.com/watch?v=dQw4w9WgXcQ"], capture_output=True, text=True, timeout=120)
+        files = [p.name + f":{p.stat().st_size}" for p in Path(work).iterdir()]
+    search = subprocess.run([*ytdlp()[:-1], "--flat-playlist", "-J", "ytsearch3:rick astley"], capture_output=True, text=True, timeout=60)
+    tail += ["DOWNLOAD exit %s files %s err %s" % (download.returncode, files, download.stderr.strip()[-400:]),
+             "SEARCH exit %s len %s err %s" % (search.returncode, len(search.stdout), search.stderr.strip()[-300:])]
     return f"yt-dlp {version}; node {node}; exit {result.returncode}; url {bool(result.stdout.strip())}; " + " / ".join(tail)
 
 
