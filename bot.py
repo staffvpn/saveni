@@ -29,7 +29,7 @@ from webapp import (
 )
 from media import (
     audio_cover, GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
-    best_matches, collection_items, collection_track, is_collection, find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
+    best_matches, match_score, collection_items, collection_track, is_collection, find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
     fetch_recognized_track, fetch_song, search_song_updates, SEARCH_SOURCES,
 )
 
@@ -427,6 +427,48 @@ async def show_song_choices(message, user_id, text, prompt="Выберите з�
             await menu_message.edit_reply_markup(reply_markup=markup)
         else:
             menu_message = await message.reply(prompt, reply_markup=markup)
+
+
+def song_label(title, artist, source):
+    name = f"{title} · {artist}" if artist and artist.casefold() not in title.casefold() else title
+    return f"{name[:60]} · {SEARCH_SOURCES.get(source, source)}"
+
+
+async def search_and_send(message, user_id, text, directory):
+    """A song name gets the single closest recording; other versions wait behind a button."""
+    ranked = await best_matches(text, limit=9)
+    if not ranked:
+        raise MediaError("Ничего не нашлось. Попробуйте написать исполнителя и название песни.")
+    actions = {f"song{index}": entry for index, entry in enumerate(ranked)}
+    actions["versions"] = text
+    code = register_offer(message, user_id, actions)
+    rows = playlist_markup().inline_keyboard
+    if len(ranked) > 1:
+        rows = rows + [[InlineKeyboardButton(text="Другие версии", callback_data=f"media:{code}:versions")]]
+    url = ranked[0][0]
+    if file_id := cached_audio(url):
+        try:
+            await message.reply_audio(file_id, caption=SIGNATURE, reply_markup=keyboard(rows))
+            count_files(1)
+            return
+        except TelegramBadRequest:
+            logging.info("Cached audio rejected by Telegram, reloading")
+    path, actual_url = await fetch_song(ranked[0], directory, tuple(ranked))
+    sent = await send_file(message, path)
+    if not sent or not sent.audio:
+        raise MediaError("Не удалось отправить MP3 в Telegram.")
+    remember_audio(sent.audio.file_id, url, actual_url)
+    try:
+        await sent.edit_reply_markup(reply_markup=keyboard(rows))
+    except TelegramAPIError:
+        pass
+
+
+async def show_versions(message, code, actions):
+    buttons = [[InlineKeyboardButton(text=song_label(entry[2], entry[3], entry[1]),
+                                     callback_data=f"media:{code}:{key}")]
+               for key, entry in actions.items() if key.startswith("song") and key != "song0"]
+    await message.reply("Другие версии этой песни:", reply_markup=keyboard(buttons))
 
 
 async def deliver_song(message, user_id, selected, alternatives):
@@ -854,8 +896,12 @@ async def choose(query, bot):
             await deliver_recognized_track(query.message, bot, user_id, actions[action],
                                            to_playlist=action == "recognized_save")
             return
+        if action == "versions":
+            await show_versions(query.message, code, actions)
+            return
         if action.startswith("song"):
-            await deliver_song(query.message, user_id, actions[action], tuple(actions.values()))
+            songs = tuple(value for key, value in actions.items() if key.startswith("song"))
+            await deliver_song(query.message, user_id, actions[action], songs)
             return
         url, source, operation = actions[action]
         await process_link(query.message, user_id, url, source, operation)
@@ -916,7 +962,7 @@ async def incoming(message, bot):
             return
 
         async def search(directory):
-            await show_song_choices(message, user_id, text)
+            await search_and_send(message, user_id, text, directory)
         await perform(message, user_id, search, "search")
         return
     url, source = found
@@ -1004,7 +1050,8 @@ async def inline_search(query: InlineQuery, bot):
     except (TimeoutError, MediaError):
         pass
     results = []
-    for url, source, title, artist in tracks[:20]:
+    tracks = sorted(tracks, key=lambda item: match_score(text, item[2], item[3], item[1]), reverse=True)
+    for url, source, title, artist in tracks[:12]:
         result_id = sha1(url.encode()).hexdigest()[:32]
         file_id = cached_audio(url)
         if file_id:

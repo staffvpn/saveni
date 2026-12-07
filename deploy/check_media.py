@@ -124,19 +124,6 @@ async def check_playlists():
     return "; ".join(results)
 
 
-async def probe_hitmos():
-    import aiohttp, re
-    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=20),
-                                     headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0"}) as session:
-        async with session.get("https://hitmos.me/search", params={"q": "скриптонит вечеринка"}) as response:
-            html = await response.text(errors="replace")
-            info = f"status {response.status} url {response.url} len {len(html)}"
-    at = html.find(".mp3")
-    chunk = html[max(0, at - 1500):at + 300] if at > -1 else html[:1500]
-    forms = re.findall(r'<form[^>]*>', html)[:3]
-    return info + " forms " + " ".join(forms) + " SNIPPET " + re.sub(r"\s+", " ", chunk)
-
-
 async def main():
     youtube = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
     checks = [
@@ -151,7 +138,6 @@ async def main():
             "https://www.instagram.com/reel/DgXnq0_g5bZ/")),
         ("Spotify without keys", check_spotify()),
         ("Playlists", check_playlists()),
-        ("Hitmos probe", probe_hitmos()),
         ("Shazam", check_shazam()),
         ("VK API without credentials", check_vk_api()),
         ("VK audio", check_file("vk_music", "audio", "https://vk.ru/audio456326545_456241427")),
