@@ -154,6 +154,18 @@ async def youtube_diag():
                 tail.append(f"BOT {label} ok {[p.name for p in got]}")
             except ME as error:
                 tail.append(f"BOT {label} error {error}")
+    import time as _t
+    started = _t.monotonic()
+    with tempfile.TemporaryDirectory() as work:
+        try:
+            got = await download_ytdlp("https://www.youtube.com/watch?v=jNQXAC9IVRw", Path(work), explain_failure=True, audio=True)
+            tail.append(f"ZOO ok {[p.name for p in got]} {(_t.monotonic()-started):.1f}s")
+        except ME as error:
+            tail.append(f"ZOO error {error}")
+    from media import search_songs as _ss
+    started = _t.monotonic()
+    found = await _ss("ChipaChip Old School")
+    tail.append(f"SEARCH sources {sorted({s for _, s, _, _ in found})} {(_t.monotonic()-started):.1f}s")
     raw = subprocess.run([*ytdlp(), "--paths", "/tmp/ytx", "-o", "%(id)s.%(ext)s", "--no-playlist", "-f",
                           "bestaudio[format_id!*=preview]/best[format_id!*=preview]", "-x", "--audio-format", "mp3",
                           "--", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"], capture_output=True, text=True, timeout=180)
