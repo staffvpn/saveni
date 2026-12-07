@@ -146,6 +146,18 @@ async def youtube_diag():
                                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ"], capture_output=True, text=True, timeout=120)
         files = [p.name + f":{p.stat().st_size}" for p in Path(work).iterdir()]
     search = subprocess.run([*ytdlp()[:-1], "--flat-playlist", "-J", "ytsearch3:rick astley"], capture_output=True, text=True, timeout=60)
+    from media import download_ytdlp, MediaError as ME
+    for label, kwargs in (("audio", {"audio": True}), ("video", {"height": 360})):
+        with tempfile.TemporaryDirectory() as work:
+            try:
+                got = await download_ytdlp("https://www.youtube.com/watch?v=dQw4w9WgXcQ", Path(work), explain_failure=True, **kwargs)
+                tail.append(f"BOT {label} ok {[p.name for p in got]}")
+            except ME as error:
+                tail.append(f"BOT {label} error {error}")
+    raw = subprocess.run([*ytdlp(), "--paths", "/tmp/ytx", "-o", "%(id)s.%(ext)s", "--no-playlist", "-f",
+                          "bestaudio[format_id!*=preview]/best[format_id!*=preview]", "-x", "--audio-format", "mp3",
+                          "--", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"], capture_output=True, text=True, timeout=180)
+    tail.append("RAWX exit %s err %s" % (raw.returncode, raw.stderr.strip()[-500:]))
     tail += ["DOWNLOAD exit %s files %s err %s" % (download.returncode, files, download.stderr.strip()[-400:]),
              "SEARCH exit %s len %s err %s" % (search.returncode, len(search.stdout), search.stderr.strip()[-300:])]
     return f"yt-dlp {version}; node {node}; exit {result.returncode}; url {bool(result.stdout.strip())}; " + " / ".join(tail)
