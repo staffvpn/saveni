@@ -124,9 +124,21 @@ async def check_playlists():
     return "; ".join(results)
 
 
+async def youtube_diag():
+    import subprocess, sys
+    from media import ytdlp
+    version = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"], capture_output=True, text=True).stdout.strip()
+    node = subprocess.run(["node", "--version"], capture_output=True, text=True).stdout.strip()
+    result = subprocess.run([*ytdlp()[:-1], "-v", "-f", "bestaudio", "-g", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
+                            capture_output=True, text=True, timeout=90)
+    tail = [line for line in result.stderr.splitlines() if "ERROR" in line or "WARNING" in line or "n challenge" in line.lower()][-6:]
+    return f"yt-dlp {version}; node {node}; exit {result.returncode}; url {bool(result.stdout.strip())}; " + " / ".join(tail)
+
+
 async def main():
     youtube = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
     checks = [
+        ("YouTube diag", youtube_diag()),
         ("YouTube search", check_search()),
         ("YouTube MP3", check_file("youtube", "audio", youtube)),
         ("YouTube video", check_file("youtube", "360", youtube)),
