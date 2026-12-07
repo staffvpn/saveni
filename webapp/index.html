@@ -87,10 +87,39 @@
   /* ---------- list ---------- */
   .head { position: relative; z-index: 1; display: flex; justify-content: space-between; align-items: flex-end; padding: 26px 6px 12px; }
   .head h2 { margin: 0; font-size: 22px; font-weight: 800; letter-spacing: -.02em; }
+  .head > div { min-width: 0; overflow-wrap: anywhere; }
+  .head > button { flex-shrink: 0; }
   .head .meta { color: var(--soft); font-size: 13px; font-weight: 600; margin-top: 2px; }
   .pill { height: 38px; padding: 0 16px; border-radius: 19px; background: var(--ink); color: var(--card); font-size: 14px;
     font-weight: 700; display: flex; align-items: center; gap: 8px; }
   .pill:active { transform: scale(.96); }
+  [hidden] { display: none !important; }
+  .collections { z-index: 1; position: relative; display: flex; gap: 7px; overflow-x: auto;
+    padding: 2px 2px 10px; scrollbar-width: thin; }
+  .chip { flex: 0 0 auto; max-width: 13rem; height: 36px; border-radius: 12px; padding: 0 12px;
+    background: var(--card); color: var(--soft); border: 1px solid var(--line); font-size: 13px;
+    font-weight: 800; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .chip[aria-pressed="true"] { background: var(--ink); color: var(--card); }
+  .chip.action { color: var(--ink); background: transparent; }
+  .collection-tools { position: relative; z-index: 1; display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 10px; }
+  .sheet { width: min(460px, calc(100% - 24px)); max-height: 78dvh; padding: 16px; border: 1px solid var(--line);
+    border-radius: 22px; outline: 0; background: var(--card); color: var(--ink); box-shadow: var(--shadow);
+    margin: auto auto calc(10px + env(safe-area-inset-bottom)); overflow: auto; }
+  .sheet::backdrop { background: rgba(0,0,0,.52); }
+  .sheet-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+  .sheet-head h3 { margin: 2px 0; overflow-wrap: anywhere; font-size: 18px; }
+  .sheet-head button { flex: 0 0 34px; height: 34px; border-radius: 10px; background: var(--raise); font-size: 22px; }
+  .sheet input[type="text"] { display: block; width: 100%; padding: 10px 12px; margin: 5px 0 12px; border-radius: 12px;
+    border: 1px solid var(--line); background: var(--raise); color: var(--ink); font: inherit; }
+  .sheet label { font-size: 14px; }
+  .sheet .choice { display: block; width: 100%; padding: 12px; margin-bottom: 6px; border-radius: 12px;
+    background: var(--raise); text-align: left; overflow-wrap: anywhere; }
+  .sheet a.choice { text-decoration: none; color: var(--ink); }
+  .sheet p { color: var(--soft); font-size: 14px; }
+  .sheet .danger { color: #b12838; }
+  [data-theme="dark"] .sheet .danger { color: #ff8290; }
+  .choice-list { max-height: 42dvh; overflow-y: auto; margin-bottom: 10px; }
+  .sheet .check { display: flex; align-items: center; gap: 10px; }
   .search { position: relative; z-index: 1; width: 100%; height: 42px; border-radius: 14px; border: 0; background: var(--card);
     color: var(--ink); font: 600 15px var(--font); padding: 0 14px; margin-bottom: 8px; outline: none; box-shadow: 0 0 0 1px var(--line); }
   .search::placeholder { color: var(--faint); }
@@ -171,18 +200,28 @@
 </section>
 
 <div class="head" id="head">
-  <div><h2>Мой плейлист</h2><div class="meta" id="meta"></div></div>
+  <div><h2 id="collectionName">Мой плейлист</h2><div class="meta" id="meta"></div></div>
   <button class="pill" id="shuffleAll" hidden>
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
     Перемешать
   </button>
 </div>
+<nav class="collections" id="collections" aria-label="Плейлист и альбомы" hidden></nav>
+<div class="collection-tools">
+  <button class="chip action" id="addTracks" hidden>Добавить треки</button>
+  <button class="chip action" id="playCollection" hidden>Слушать</button>
+  <button class="chip action" id="recommend" hidden>Рекомендации</button>
+</div>
 <input class="search" id="search" placeholder="Поиск по плейлисту" autocomplete="off" hidden>
 <ol id="list" hidden></ol>
 <div class="empty" id="empty" hidden>
   <b>Здесь пока тихо</b>
-  Нажмите «В плейлист» под любым треком в боте, и он появится здесь.
+  <span id="emptyHint">Нажмите «В плейлист» под любым треком в боте, и он появится здесь.</span>
 </div>
+<dialog class="sheet" id="sheet" aria-labelledby="sheetTitle">
+  <div class="sheet-head"><h3 id="sheetTitle"></h3><button type="button" id="closeSheet" aria-label="Закрыть">×</button></div>
+  <div id="sheetBody"></div>
+</dialog>
 
 <div class="mini" id="mini">
   <div class="thumb"><img id="miniCover" alt=""></div>
@@ -204,6 +243,9 @@ const store = { get(k, d) { try { return localStorage.getItem(k) ?? d; } catch {
                 set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
 
 let tracks = [], order = [], pos = 0, started = false;
+let albums = [], mainIds = [], library = new Map(), ready = false;
+let selectedAlbum = 0, queueAlbum = 0, refreshVersion = 0;
+const queuedExtras = new Set();
 let shuffleOn = store.get("shuffle", "0") === "1";
 let repeat = store.get("repeat", "off");
 let query = "";
@@ -225,6 +267,9 @@ const tap = (kind = "light") => { try { tg?.HapticFeedback?.impactOccurred(kind)
 const current = () => (order.length ? tracks[order[pos]] : null);
 const shuffled = (list) => { for (let i = list.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [list[i], list[j]] = [list[j], list[i]]; } return list; };
 const artistOf = (t) => t?.performer || "Неизвестный исполнитель";
+const albumName = (id) => albums.find((album) => album.id === id)?.title || "Мой плейлист";
+const collectionIds = (id) => id ? (albums.find((album) => album.id === id)?.track_ids || []) : mainIds;
+const collection = (id) => collectionIds(id).map((trackId) => library.get(trackId)).filter(Boolean);
 function plural(n, one, few, many) { const a = n % 10, b = n % 100; return a === 1 && b !== 11 ? one : a >= 2 && a <= 4 && (b < 12 || b > 14) ? few : many; }
 
 function hue(t) { let h = 0; for (const c of (t?.title || "?")) h = (h * 31 + c.codePointAt(0)) % 360; return h; }
@@ -249,6 +294,24 @@ async function api(path, options = {}) {
   if (!response.ok) throw new Error(String(response.status));
   return response.json();
 }
+const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body) });
+
+function button(text, className, action) {
+  const el = document.createElement("button");
+  el.type = "button"; el.textContent = text; el.className = className;
+  el.addEventListener("click", action);
+  return el;
+}
+
+function openSheet(title) {
+  $("sheetTitle").textContent = title;
+  const body = $("sheetBody");
+  body.replaceChildren();
+  if (!$("sheet").open) $("sheet").showModal();
+  return body;
+}
+
+function closeSheet() { if ($("sheet").open) $("sheet").close(); }
 
 /* ---------- glow from the cover ---------- */
 const glowCache = {};
@@ -327,7 +390,8 @@ function renderPlayer() {
   $("prev").disabled = $("next").disabled = $("toggle").disabled = !t;
   $("title").textContent = t ? t.title : "Плейлист пуст";
   $("artist").textContent = t ? artistOf(t) : "СЕЙВНИ";
-  $("position").textContent = t ? `${pos + 1} из ${order.length}${shuffleOn ? " · вперемешку" : ""}` : "";
+  const queueLabel = queueAlbum !== selectedAlbum ? ` · ${albumName(queueAlbum)}` : "";
+  $("position").textContent = t ? `${pos + 1} из ${order.length}${queueLabel}${shuffleOn ? " · вперемешку" : ""}` : "";
   if (!started) { seek.value = 0; paint(0); $("cur").textContent = "0:00"; $("dur").textContent = t?.duration ? fmt(t.duration) : "0:00"; }
   renderStage(); setGlow(t);
   if (t) { $("miniCover").src = art(t); $("miniTitle").textContent = t.title; $("miniArtist").textContent = artistOf(t); }
@@ -338,15 +402,24 @@ function renderPlayer() {
 }
 
 function renderList() {
-  const total = tracks.reduce((s, t) => s + (t.duration || 0), 0);
-  $("meta").textContent = tracks.length ? `${tracks.length} ${plural(tracks.length, "трек", "трека", "треков")} · ${Math.max(1, Math.round(total / 60))} мин` : "";
-  $("empty").hidden = tracks.length > 0;
-  $("list").hidden = !tracks.length;
-  $("shuffleAll").hidden = tracks.length < 2;
-  $("search").hidden = tracks.length < 7;
+  const visible = collection(selectedAlbum);
+  const total = visible.reduce((sum, track) => sum + (track.duration || 0), 0);
+  $("collectionName").textContent = albumName(selectedAlbum);
+  $("meta").textContent = visible.length ? `${visible.length} ${plural(visible.length, "трек", "трека", "треков")} · ${Math.max(1, Math.round(total / 60))} мин` : "";
+  $("empty").hidden = !ready || visible.length > 0;
+  $("empty").querySelector("b").textContent = selectedAlbum ? "Альбом пуст" : "Здесь пока тихо";
+  $("emptyHint").textContent = selectedAlbum
+    ? "Нажмите «Добавить треки», чтобы собрать альбом."
+    : "Нажмите «В плейлист» под любым треком в боте, и он появится здесь.";
+  $("list").hidden = !visible.length;
+  $("shuffleAll").hidden = visible.length < 2;
+  $("search").hidden = visible.length < 7;
+  $("addTracks").hidden = !selectedAlbum;
+  $("playCollection").hidden = !visible.length || queueAlbum === selectedAlbum;
+  $("recommend").hidden = !visible.some((track) => track.performer);
   const t0 = current(), q = query.trim().toLowerCase();
   const list = $("list"); list.innerHTML = "";
-  tracks.forEach((t, i) => {
+  visible.forEach((t) => {
     if (q && !`${t.title} ${t.performer}`.toLowerCase().includes(q)) return;
     const li = document.createElement("li");
     const isCurrent = started && t0 && t0.id === t.id;
@@ -358,12 +431,31 @@ function renderList() {
     li.querySelector("img").src = art(t);
     li.querySelector(".t").textContent = t.title;
     li.querySelector(".a").textContent = artistOf(t);
-    li.addEventListener("click", () => { tap(); startFrom(i); window.scrollTo({ top: 0, behavior: "smooth" }); });
+    li.addEventListener("click", () => { tap(); startFrom(t.id); window.scrollTo({ top: 0, behavior: "smooth" }); });
     li.querySelector(".more").addEventListener("click", (e) => { e.stopPropagation(); menu(t); });
     list.appendChild(li);
   });
 }
 const render = () => { renderPlayer(); renderList(); };
+
+function renderCollections() {
+  const nav = $("collections");
+  const buttons = [{ id: 0, title: "Мой плейлист" }, ...albums].map(({ id, title }) => {
+    const item = button(title, "chip", () => selectCollection(id));
+    item.setAttribute("aria-pressed", String(id === selectedAlbum));
+    return item;
+  });
+  nav.replaceChildren(...buttons, button("+ Создать альбом", "chip action", () => createAlbum()));
+  nav.hidden = !ready;
+}
+
+function selectCollection(id) {
+  if (selectedAlbum === id) return;
+  selectedAlbum = id; query = ""; $("search").value = "";
+  if (!started) { queueAlbum = id; syncQueue(); }
+  renderCollections(); render();
+  $("collections").querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
 
 /* ---------- playback ---------- */
 function naturalOrder(start = 0) {
@@ -381,7 +473,17 @@ function load(p, autoplay = true) {
   render();
 }
 
-function startFrom(index) { naturalOrder(index); load(pos); }
+function setQueueFromCollection() {
+  queueAlbum = selectedAlbum;
+  queuedExtras.clear();
+  tracks = collection(queueAlbum);
+}
+
+function startFrom(id) {
+  setQueueFromCollection();
+  const index = tracks.findIndex((track) => track.id === id);
+  if (index >= 0) { naturalOrder(index); load(pos); }
+}
 
 // step through the queue; `browse` comes from swiping the covers
 function go(step, auto = false, browse = false) {
@@ -422,18 +524,23 @@ function prefetchNext() {
 
 /* ---------- track menu ---------- */
 function menu(t) {
-  const act = (id) => { if (id === "next") playNext(t); if (id === "remove") remove(t); };
-  if (tg?.showPopup) {
-    tg.showPopup({ title: t.title.slice(0, 64), message: artistOf(t).slice(0, 200), buttons: [
-      { id: "next", type: "default", text: "Играть следующим" },
-      { id: "remove", type: "destructive", text: "Убрать из плейлиста" },
-      { type: "cancel" } ] }, act);
-  } else if (confirm(`Убрать «${t.title}» из плейлиста?`)) act("remove");
+  const from = selectedAlbum;
+  openSheet(t.title).append(
+    button("Играть следующим", "choice", () => { closeSheet(); playNext(t); }),
+    button("Куда добавить трек", "choice", () => chooseAlbum(t)),
+    button(from ? "Убрать из альбома" : "Убрать из плейлиста", "choice danger", () => {
+      closeSheet(); remove(t, from);
+    }),
+  );
 }
 
 function playNext(t) {
-  const index = tracks.indexOf(t);
-  if (!started) { startFrom(index); return; }
+  if (!started) { startFrom(t.id); return; }
+  let index = tracks.findIndex((track) => track.id === t.id);
+  if (index < 0) {
+    queuedExtras.add(t.id);
+    index = tracks.push(t) - 1;
+  }
   const at = order.indexOf(index);
   if (at === pos) return;
   if (at > -1) { order.splice(at, 1); if (at < pos) pos--; }
@@ -441,18 +548,124 @@ function playNext(t) {
   toast("Будет играть следующим"); render();
 }
 
-async function remove(t) {
-  try { await api("api/remove", { method: "POST", body: JSON.stringify({ id: t.id }) }); }
+async function remove(t, albumId) {
+  try { await post("api/remove", { id: t.id, album_id: albumId }); }
   catch { toast("Не получилось убрать трек"); return; }
-  const playing = current();
-  const queue = order.map((i) => tracks[i].id).filter((id) => id !== t.id);
-  tracks = tracks.filter((x) => x.id !== t.id);
-  order = queue.map((id) => tracks.findIndex((x) => x.id === id));
-  if (playing && playing.id === t.id) {
-    audio.pause(); audio.removeAttribute("src"); started = false;
-    pos = Math.min(pos, Math.max(0, order.length - 1));
-  } else if (playing) pos = Math.max(0, queue.indexOf(playing.id));
-  render(); toast("Трек убран");
+  await refresh();
+  toast("Трек убран");
+}
+
+function createAlbum(trackId) {
+  const form = document.createElement("form");
+  const label = document.createElement("label");
+  label.htmlFor = "newAlbumName"; label.textContent = "Название альбома";
+  const input = document.createElement("input");
+  input.id = "newAlbumName"; input.type = "text"; input.placeholder = "Новый альбом"; input.maxLength = 64;
+  const submit = document.createElement("button");
+  submit.type = "submit"; submit.className = "pill"; submit.textContent = "Создать";
+  form.append(label, input, submit);
+  openSheet("Создать альбом").append(form);
+  input.focus();
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    try {
+      const album = await post("api/albums", { title: input.value.trim() });
+      closeSheet();
+      albums.push(album);
+      selectCollection(album.id);
+      if (trackId) await addToCollection(album.id, [trackId]);
+      else await refresh();
+    } catch { submit.disabled = false; toast("Не получилось создать альбом"); }
+  });
+}
+
+function chooseAlbum(track) {
+  const body = openSheet("Куда добавить трек?");
+  const destinations = [...albums];
+  if (selectedAlbum) destinations.unshift({ id: 0, title: "Мой плейлист", track_ids: mainIds });
+  destinations.forEach(({ id, title, track_ids }) => {
+    const added = track_ids.includes(track.id);
+    const item = button(added ? `${title} ✓` : title, "choice", () => addToCollection(id, [track.id]));
+    item.disabled = added;
+    body.append(item);
+  });
+  body.append(button("+ Создать альбом", "choice", () => createAlbum(track.id)));
+}
+
+function pickTracks() {
+  const albumId = selectedAlbum;
+  const included = new Set(collectionIds(albumId));
+  const available = [...library.values()].filter((track) => !included.has(track.id));
+  const body = openSheet("Добавить треки");
+  if (!available.length) {
+    const note = document.createElement("p");
+    note.textContent = library.size ? "Все сохранённые треки уже в альбоме." : "Сначала сохраните треки в боте.";
+    body.append(note);
+    return;
+  }
+  const selected = new Set();
+  const list = document.createElement("div");
+  list.className = "choice-list";
+  const submit = button("Добавить", "pill", () => addToCollection(albumId, [...selected]));
+  submit.disabled = true;
+  for (const track of available) {
+    const label = document.createElement("label");
+    label.className = "choice check";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.addEventListener("change", () => {
+      if (input.checked) selected.add(track.id); else selected.delete(track.id);
+      submit.disabled = !selected.size;
+    });
+    label.append(input, `${track.title} · ${artistOf(track)}`);
+    list.append(label);
+  }
+  body.append(list, submit);
+}
+
+let adding = false;
+async function addToCollection(albumId, trackIds) {
+  if (adding) return;
+  adding = true;
+  try {
+    await post("api/albums/tracks", { album_id: albumId, track_ids: trackIds });
+    closeSheet();
+    await refresh();
+    toast(trackIds.length === 1 ? "Трек добавлен" : "Треки добавлены");
+  } catch { toast("Не получилось добавить треки"); }
+  finally { adding = false; }
+}
+
+async function showRecommendations() {
+  const body = openSheet("Рекомендации");
+  const list = document.createElement("div");
+  list.className = "choice-list";
+  const note = document.createElement("p");
+  note.textContent = "Ищу другие треки сохранённых исполнителей…";
+  body.append(note, list);
+  try {
+    const data = await api("api/recommendations?album_id=" + selectedAlbum);
+    note.textContent = data.tracks.length ? "Нажмите на трек, чтобы найти его в боте."
+                                         : "Не нашёл других треков этих исполнителей.";
+    for (const track of data.tracks) {
+      const link = document.createElement("a");
+      link.href = track.url; link.className = "choice";
+      const title = document.createElement("div");
+      title.className = "t"; title.textContent = track.title;
+      const artist = document.createElement("div");
+      artist.className = "a"; artist.textContent = track.artist;
+      link.append(title, artist);
+      if (tg?.openTelegramLink) {
+        link.addEventListener("click", (event) => {
+          try { tg.openTelegramLink(link.href); } catch { return; }
+          event.preventDefault();
+          tg.close();
+        });
+      }
+      list.append(link);
+    }
+  } catch { note.textContent = "Рекомендации пока недоступны. Попробуйте позже."; }
 }
 
 /* ---------- events ---------- */
@@ -468,8 +681,16 @@ $("prev").addEventListener("click", () => { tap(); go(-1); });
 $("shuffle").addEventListener("click", () => { tap(); setShuffle(!shuffleOn); toast(shuffleOn ? "Перемешивание включено" : "По порядку"); });
 $("shuffleAll").addEventListener("click", () => {
   tap("medium"); shuffleOn = true; store.set("shuffle", "1");
+  setQueueFromCollection();
   naturalOrder(Math.floor(Math.random() * tracks.length)); load(0); window.scrollTo({ top: 0, behavior: "smooth" });
 });
+$("playCollection").addEventListener("click", () => {
+  const track = collection(selectedAlbum)[0];
+  if (track) { startFrom(track.id); window.scrollTo({ top: 0, behavior: "smooth" }); }
+});
+$("addTracks").addEventListener("click", pickTracks);
+$("recommend").addEventListener("click", showRecommendations);
+$("closeSheet").addEventListener("click", closeSheet);
 $("repeat").addEventListener("click", () => {
   tap(); repeat = { off: "all", all: "one", one: "off" }[repeat]; store.set("repeat", repeat);
   toast({ off: "Повтор выключен", all: "Повтор плейлиста", one: "Повтор трека" }[repeat]); renderPlayer();
@@ -509,24 +730,44 @@ if ("mediaSession" in navigator) {
   try { navigator.mediaSession.setActionHandler("seekto", (d) => { audio.currentTime = d.seekTime; }); } catch {}
 }
 
+function syncQueue() {
+  const keepId = current()?.id;
+  const previous = order.map((index) => tracks[index]?.id);
+  const ids = new Set([...collectionIds(queueAlbum), ...queuedExtras]);
+  tracks = [...ids].map((id) => library.get(id)).filter(Boolean);
+  if (!started || !tracks.some((track) => track.id === keepId)) {
+    if (started) {
+      started = false; audio.pause(); audio.removeAttribute("src"); audio.load();
+      $("card").classList.remove("loading");
+      $("mini").classList.remove("show");
+      queuedExtras.clear(); queueAlbum = selectedAlbum; tracks = collection(queueAlbum);
+    }
+    naturalOrder();
+    return;
+  }
+  const indices = new Map(tracks.map((track, index) => [track.id, index]));
+  const queue = new Set([...previous.filter((id) => indices.has(id)), ...indices.keys()]);
+  order = [...queue].map((id) => indices.get(id));
+  pos = order.indexOf(indices.get(keepId));
+}
+
 async function refresh() {
+  const version = ++refreshVersion;
   try {
     const data = await api("api/playlist");
-    const keepId = current()?.id;
-    const queue = order.map((i) => tracks[i]?.id);
-    tracks = data.tracks;
-    if (keepId && started) {
-      order = queue.map((id) => tracks.findIndex((t) => t.id === id)).filter((i) => i >= 0);
-      const known = new Set(order);
-      tracks.forEach((_, i) => { if (!known.has(i)) order.push(i); });
-      pos = Math.max(0, order.findIndex((i) => tracks[i].id === keepId));
-    } else naturalOrder(0);
-    render();
+    if (version !== refreshVersion) return;
+    ready = true;
+    albums = data.albums || [];
+    mainIds = data.tracks.map((track) => track.id);
+    library = new Map([...data.tracks, ...(data.album_tracks || [])].map((track) => [track.id, track]));
+    syncQueue(); renderCollections(); render();
   } catch {
+    if (version !== refreshVersion) return;
+    if (ready) { toast("Не удалось обновить плейлист"); return; }
     $("empty").hidden = false;
-    $("empty").innerHTML = tg?.initData ? "<b>Не удалось загрузить</b>Закройте и откройте плейлист ещё раз."
-                                         : "<b>Откройте из бота</b>Плейлист работает внутри Telegram, в боте СЕЙВНИ.";
-    renderPlayer();
+    $("empty").querySelector("b").textContent = tg?.initData ? "Не удалось загрузить" : "Откройте из бота";
+    $("emptyHint").textContent = tg?.initData ? "Закройте и откройте плейлист ещё раз."
+                                             : "Плейлист работает внутри Telegram, в боте СЕЙВНИ.";
   }
 }
 tg?.onEvent?.("activated", refresh);

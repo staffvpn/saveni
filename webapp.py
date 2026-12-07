@@ -19,6 +19,7 @@ from urllib.parse import parse_qsl
 import aiohttp
 from aiohttp import web
 from aiogram.exceptions import TelegramAPIError
+from music_catalog import recommend_tracks
 
 PAGE = Path(__file__).with_name("webapp") / "index.html"
 CACHE_LIMIT = 3 * 1024 * 1024 * 1024
@@ -42,6 +43,18 @@ def init_playlists(db):
             track_id INTEGER NOT NULL,
             added_at INTEGER NOT NULL,
             PRIMARY KEY (user_id, track_id)
+        );
+        CREATE TABLE IF NOT EXISTS albums (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            title TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS albums_by_user ON albums (user_id);
+        CREATE TABLE IF NOT EXISTS album_tracks (
+            album_id INTEGER NOT NULL,
+            track_id INTEGER NOT NULL,
+            added_at INTEGER NOT NULL,
+            PRIMARY KEY (album_id, track_id)
         );
     """)
     columns = {row[1] for row in db.execute("PRAGMA table_info(tracks)")}
@@ -95,6 +108,28 @@ def add_to_playlist(db, user_id, track_id):
     return cursor.rowcount > 0
 
 
+USER_COLLECTIONS = """
+    SELECT 0 AS album_id, track_id, added_at FROM playlist WHERE user_id = ?
+    UNION ALL
+    SELECT album_tracks.album_id, track_id, added_at FROM album_tracks
+    JOIN albums ON albums.id = album_tracks.album_id WHERE albums.user_id = ?
+"""
+
+
+async def json_object(request):
+    try:
+        body = await request.json()
+    except ValueError:
+        raise web.HTTPBadRequest() from None
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest()
+    return body
+
+
+def valid_id(value, minimum=1):
+    return type(value) is int and minimum <= value <= 2**63 - 1
+
+
 def verify_init_data(init_data, token, max_age=7 * 86400):
     """Return the Telegram user id if initData is signed by this bot."""
     pairs = dict(parse_qsl(init_data or "", keep_blank_values=True))
@@ -140,30 +175,109 @@ class PlaylistServer:
 
     async def playlist(self, request):
         user_id = self.user(request)
-        rows = self.db.execute("""
-            SELECT tracks.id, tracks.title, tracks.performer, tracks.duration, tracks.thumb_file_id
-            FROM playlist JOIN tracks ON tracks.id = playlist.track_id
-            WHERE playlist.user_id = ? ORDER BY playlist.added_at, tracks.id
-        """, (user_id,)).fetchall()
+        albums = {album_id: {"id": album_id, "title": title, "track_ids": []}
+                  for album_id, title in self.db.execute(
+                      "SELECT id, title FROM albums WHERE user_id = ? ORDER BY id", (user_id,))}
+        rows = self.db.execute(f"""
+            WITH collections AS ({USER_COLLECTIONS})
+            SELECT album_id, tracks.id, tracks.title, tracks.performer, tracks.duration, tracks.thumb_file_id
+            FROM collections JOIN tracks ON tracks.id = collections.track_id
+            ORDER BY album_id, collections.added_at, tracks.id
+        """, (user_id, user_id))
         expires = int(time.time()) + LINK_LIFETIME
-        tracks = []
-        for track_id, title, performer, duration, thumb in rows:
+        main_tracks, album_tracks = {}, {}
+        for album_id, track_id, title, performer, duration, thumb in rows:
+            if album_id:
+                albums[album_id]["track_ids"].append(track_id)
+                if track_id in main_tracks or track_id in album_tracks:
+                    continue
             query = f"{track_id}?u={user_id}&e={expires}&s={self.sign(user_id, track_id, expires)}"
-            tracks.append({
+            target = album_tracks if album_id else main_tracks
+            target[track_id] = {
                 "id": track_id, "title": title, "performer": performer, "duration": duration,
                 "src": f"audio/{query}", "cover": f"cover/{query}" if thumb else None,
-            })
-        return web.json_response({"tracks": tracks})
+            }
+        return web.json_response({"tracks": list(main_tracks.values()),
+                                  "albums": list(albums.values()), "album_tracks": list(album_tracks.values())})
+
+    def require_album(self, user_id, album_id):
+        if not valid_id(album_id, minimum=0):
+            raise web.HTTPBadRequest()
+        if album_id and not self.db.execute("SELECT id FROM albums WHERE user_id = ? AND id = ?",
+                                            (user_id, album_id)).fetchone():
+            raise web.HTTPNotFound()
+
+    async def create_album(self, request):
+        user_id = self.user(request)
+        body = await json_object(request)
+        title = body.get("title", "")
+        if not isinstance(title, str) or len(title) > 64:
+            raise web.HTTPBadRequest()
+        title = " ".join(title.split()) or "Новый альбом"
+        with self.db:
+            row = self.db.execute("INSERT INTO albums (user_id, title) VALUES (?, ?)", (user_id, title))
+        return web.json_response({"id": row.lastrowid, "title": title, "track_ids": []}, status=201)
+
+    async def add_tracks(self, request):
+        user_id = self.user(request)
+        body = await json_object(request)
+        album_id = body.get("album_id")
+        self.require_album(user_id, album_id)
+        track_ids = body.get("track_ids")
+        if not isinstance(track_ids, list) or not track_ids or not all(valid_id(item) for item in track_ids):
+            raise web.HTTPBadRequest()
+        available = {track_id for track_id, in self.db.execute(
+            f"SELECT track_id FROM ({USER_COLLECTIONS})", (user_id, user_id))}
+        if not set(track_ids) <= available:
+            raise web.HTTPNotFound()
+        now = int(time.time())
+        with self.db:
+            if album_id:
+                self.db.executemany("INSERT OR IGNORE INTO album_tracks VALUES (?, ?, ?)",
+                                    ((album_id, track_id, now) for track_id in track_ids))
+            else:
+                self.db.executemany("INSERT OR IGNORE INTO playlist VALUES (?, ?, ?)",
+                                    ((user_id, track_id, now) for track_id in track_ids))
+        return web.json_response({"ok": True})
 
     async def remove(self, request):
         user_id = self.user(request)
-        try:
-            track_id = int((await request.json())["id"])
-        except (ValueError, KeyError, TypeError):
-            raise web.HTTPBadRequest() from None
+        body = await json_object(request)
+        album_id = body.get("album_id", 0)
+        track_id = body.get("id")
+        self.require_album(user_id, album_id)
+        if not valid_id(track_id):
+            raise web.HTTPBadRequest()
         with self.db:
-            self.db.execute("DELETE FROM playlist WHERE user_id = ? AND track_id = ?", (user_id, track_id))
+            if album_id:
+                self.db.execute("DELETE FROM album_tracks WHERE album_id = ? AND track_id = ?", (album_id, track_id))
+            else:
+                self.db.execute("DELETE FROM playlist WHERE user_id = ? AND track_id = ?", (user_id, track_id))
         return web.json_response({"ok": True})
+
+    async def recommendations(self, request):
+        user_id = self.user(request)
+        try:
+            album_id = int(request.query.get("album_id", "0"))
+        except ValueError:
+            raise web.HTTPBadRequest() from None
+        self.require_album(user_id, album_id)
+        rows = self.db.execute(f"""
+            WITH collections AS ({USER_COLLECTIONS})
+            SELECT album_id, performer, title FROM collections
+            JOIN tracks ON tracks.id = collections.track_id ORDER BY collections.added_at DESC
+        """, (user_id, user_id)).fetchall()
+        seeds = [artist for collection_id, artist, _ in rows if collection_id == album_id]
+        saved = [(artist, title) for _, artist, title in rows]
+        try:
+            tracks = await recommend_tracks(seeds, saved)
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            raise web.HTTPBadGateway() from None
+        if tracks:
+            username = (await self.bot.me()).username
+            for track in tracks:
+                track["url"] = f"https://t.me/{username}?start=rec_{track['id']}"
+        return web.json_response({"tracks": tracks})
 
     def check_link(self, request):
         try:
@@ -247,6 +361,9 @@ class PlaylistServer:
         app = web.Application()
         app.router.add_get("/", self.page)
         app.router.add_get("/api/playlist", self.playlist)
+        app.router.add_post("/api/albums", self.create_album)
+        app.router.add_post("/api/albums/tracks", self.add_tracks)
+        app.router.add_get("/api/recommendations", self.recommendations)
         app.router.add_post("/api/remove", self.remove)
         app.router.add_get("/audio/{track}", self.audio)
         app.router.add_get("/cover/{track}", self.cover)

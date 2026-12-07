@@ -312,6 +312,7 @@ jobs:
           from tempfile import TemporaryDirectory
           from urllib.request import Request, urlopen
           from media import MediaError, fetch, fetch_song, search_song_updates, search_songs
+          from music_catalog import recommend_tracks
           def audio_duration(file):
               return float(subprocess.check_output(
                   ["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -379,6 +380,10 @@ jobs:
                       print(f"Hitmos {path}: {error}")
 
           async def main():
+              suggestions = await recommend_tracks(["Gift Giver"], [("Gift Giver", "Loose Cannon")])
+              if not suggestions:
+                  raise RuntimeError("The recommendations catalog did not return any tracks")
+              print(f"Playlist recommendations verified: {len(suggestions)} tracks")
               with TemporaryDirectory() as work:
                   try:
                       images, _ = await fetch("https://music.yandex.ru/album/20446342/track/97578203",
