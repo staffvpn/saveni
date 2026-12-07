@@ -162,6 +162,15 @@ async def youtube_diag():
             tail.append(f"ZOO ok {[p.name for p in got]} {(_t.monotonic()-started):.1f}s")
         except ME as error:
             tail.append(f"ZOO error {error}")
+    from media import lookup_songs as _ls, match_songs as _ms
+    import re as _re
+    started = _t.monotonic()
+    try:
+        entries = await _ls("youtube", "ChipaChip Old School")
+        terms = set(_re.findall(r"[^\W_]+", "chipachip old school"))
+        tail.append(f"YT lookup {len(entries or [])} entries {(_t.monotonic()-started):.1f}s matched {len(_ms('youtube', entries, terms))}; first {[(e.get('title'), e.get('uploader'), e.get('channel')) for e in (entries or [])[:2]]}")
+    except Exception as error:
+        tail.append(f"YT lookup {type(error).__name__} {error} {(_t.monotonic()-started):.1f}s")
     from media import search_songs as _ss
     started = _t.monotonic()
     found = await _ss("ChipaChip Old School")
