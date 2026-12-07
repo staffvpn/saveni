@@ -23,6 +23,8 @@ from aiogram.exceptions import TelegramAPIError
 PAGE = Path(__file__).with_name("webapp") / "index.html"
 CACHE_LIMIT = 3 * 1024 * 1024 * 1024
 LINK_LIFETIME = 12 * 3600
+TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024
+AUDIO_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4"}
 
 
 def init_playlists(db):
@@ -45,26 +47,44 @@ def init_playlists(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(tracks)")}
     if "thumb_file_id" not in columns:
         db.execute("ALTER TABLE tracks ADD COLUMN thumb_file_id TEXT")
+    if "audio_suffix" not in columns:
+        db.execute("ALTER TABLE tracks ADD COLUMN audio_suffix TEXT NOT NULL DEFAULT '.mp3'")
+    if "shareable" not in columns:
+        db.execute("ALTER TABLE tracks ADD COLUMN shareable INTEGER NOT NULL DEFAULT 1")
 
 
-def save_track(db, audio):
-    """Store a Telegram Audio object and return its track id."""
-    title = audio.title or Path(audio.file_name or "Трек").stem
+def playlist_audio_suffix(media):
+    suffix = Path(media.file_name or "").suffix.lower()
+    if suffix in AUDIO_TYPES:
+        return suffix
+    mime = (media.mime_type or "").lower()
+    return {"audio/mpeg": ".mp3", "audio/mp3": ".mp3", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a"}.get(mime)
+
+
+def save_track(db, audio, *, shareable=True):
+    """Store Telegram audio, including audio forwarded as a document."""
+    title = getattr(audio, "title", None) or Path(audio.file_name or "Трек").stem
+    performer = getattr(audio, "performer", None) or ""
+    duration = getattr(audio, "duration", 0)
     thumb = getattr(audio, "thumbnail", None)
+    suffix = playlist_audio_suffix(audio) or ".mp3"
     with db:
         db.execute("""
-            INSERT INTO tracks (file_unique_id, file_id, title, performer, duration, thumb_file_id)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO tracks (file_unique_id, file_id, title, performer, duration,
+                                thumb_file_id, audio_suffix, shareable)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(file_unique_id) DO UPDATE SET file_id = excluded.file_id,
-                thumb_file_id = COALESCE(excluded.thumb_file_id, tracks.thumb_file_id)
-        """, (audio.file_unique_id, audio.file_id, title[:200], (audio.performer or "")[:200],
-              int(audio.duration or 0), thumb.file_id if thumb else None))
+                thumb_file_id = COALESCE(excluded.thumb_file_id, tracks.thumb_file_id),
+                audio_suffix = excluded.audio_suffix,
+                shareable = MAX(tracks.shareable, excluded.shareable)
+        """, (audio.file_unique_id, audio.file_id, title[:200], performer[:200], int(duration or 0),
+              thumb.file_id if thumb else None, suffix, shareable))
     return db.execute("SELECT id FROM tracks WHERE file_unique_id = ?",
                       (audio.file_unique_id,)).fetchone()[0]
 
 
 def track_by_file(db, file_id):
-    row = db.execute("SELECT id FROM tracks WHERE file_id = ?", (file_id,)).fetchone()
+    row = db.execute("SELECT id FROM tracks WHERE file_id = ? AND shareable = 1", (file_id,)).fetchone()
     return row[0] if row else None
 
 
@@ -170,13 +190,14 @@ class PlaylistServer:
 
     async def audio(self, request):
         track_id = self.check_link(request)
-        row = self.db.execute("SELECT file_id, file_unique_id FROM tracks WHERE id = ?",
+        row = self.db.execute("SELECT file_id, file_unique_id, audio_suffix FROM tracks WHERE id = ?",
                               (track_id,)).fetchone()
         if not row:
             raise web.HTTPNotFound()
         path = await self.cached(*row)
         return web.FileResponse(path, headers={
-            "Content-Type": "audio/mpeg", "Cache-Control": "private, max-age=86400",
+            "Content-Type": AUDIO_TYPES[row[2]], "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
         })
 
     async def cached(self, file_id, unique_id, suffix=".mp3"):
@@ -192,10 +213,10 @@ class PlaylistServer:
                 file = await self.bot.get_file(file_id)
             except TelegramAPIError:
                 raise web.HTTPRequestEntityTooLarge(
-                    max_size=20 * 1024 * 1024, actual_size=0,
+                    max_size=TELEGRAM_DOWNLOAD_LIMIT, actual_size=0,
                     text="Telegram не отдаёт этот файл боту.") from None
             url = f"https://api.telegram.org/file/bot{self.token}/{file.file_path}"
-            partial = path.with_suffix(".part")
+            partial = path.with_suffix(path.suffix + ".part")
             try:
                 async with aiohttp.ClientSession(trust_env=True,
                                                  timeout=aiohttp.ClientTimeout(total=120)) as session:
@@ -213,7 +234,7 @@ class PlaylistServer:
         return path
 
     def trim(self):
-        files = sorted((item for item in self.cache.iterdir() if item.suffix in {".mp3", ".jpg"}),
+        files = sorted((item for item in self.cache.iterdir() if item.suffix in AUDIO_TYPES or item.suffix == ".jpg"),
                        key=lambda item: item.stat().st_mtime)
         total = sum(item.stat().st_size for item in files)
         for item in files:

@@ -24,7 +24,8 @@ from aiogram.types import (
 )
 
 from webapp import (
-    PlaylistServer, add_to_playlist, init_playlists, save_track, track_by_file,
+    PlaylistServer, TELEGRAM_DOWNLOAD_LIMIT, add_to_playlist, init_playlists, playlist_audio_suffix,
+    save_track, track_by_file,
 )
 from media import (
     audio_cover, GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
@@ -70,8 +71,10 @@ def keyboard(rows):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def playlist_markup(track_id=None):
+def playlist_markup(track_id=None, *, forwarded=False):
     data = f"pl:{track_id}" if track_id else "pl"
+    if forwarded:
+        data = "pl:forwarded"
     return keyboard([[InlineKeyboardButton(text="В плейлист", callback_data=data)]])
 
 
@@ -609,7 +612,8 @@ async def start(message, bot):
             "SoundCloud, Яндекс Музыка, Spotify — треки и альбомы\n\n"
             "Напишите название песни — найду MP3 на всех площадках.\n"
             "В любом чате наберите @savenibot и название песни — трек отправится прямо туда.\n"
-            "Пришлите голосовое, кружок или видео — узнаю, что за песня.\n\n"
+            "Пришлите голосовое, кружок или видео — узнаю, что за песня.\n"
+            "Перешлите аудио из Telegram и нажмите «В плейлист».\n\n"
             "Кнопка «Добавить бота в группу» — под полем сообщения.",
             reply_markup=main_keyboard(message.from_user.id),
         )
@@ -792,6 +796,27 @@ async def choose(query, bot):
         await process_link(query.message, user_id, url, source, operation)
 
 
+def forwarded_track(message):
+    if message.chat.type != ChatType.PRIVATE or not message.forward_origin:
+        return None
+    if message.audio:
+        return message.audio
+    if message.document and playlist_audio_suffix(message.document):
+        return message.document
+    return None
+
+
+@router.message(lambda message: forwarded_track(message) is not None)
+async def offer_forwarded_track(message, bot):
+    if not message.from_user or not await authorize(message, bot, message.from_user.id):
+        return
+    audio = forwarded_track(message)
+    if audio.file_size and audio.file_size > TELEGRAM_DOWNLOAD_LIMIT:
+        await message.reply("В плеере доступны аудиофайлы до 20 МБ.")
+        return
+    await message.reply("Добавить этот трек в ваш плейлист?", reply_markup=playlist_markup(forwarded=True))
+
+
 @router.message(F.chat.type == ChatType.PRIVATE, F.voice | F.video_note | F.video | F.audio)
 async def recognize_message(message, bot):
     if message.chat.type != ChatType.PRIVATE or not await authorize(message, bot, message.from_user.id):
@@ -953,16 +978,29 @@ async def open_playlist(message):
         text="Открыть плейлист", web_app=WebAppInfo(url=webapp_url))]]))
 
 
-@router.callback_query(F.data.regexp(r"^pl(?::\d+)?$"))
-async def add_track(query):
+@router.callback_query(F.data.regexp(r"^pl(?::(?:\d+|forwarded))?$"))
+async def add_track(query, bot):
     """Any listener can save the track under a message to their own playlist."""
     _, _, identifier = query.data.partition(":")
     audio = getattr(query.message, "audio", None) if query.message else None
-    if audio:
+    if identifier == "forwarded":
+        original = getattr(query.message, "reply_to_message", None)
+        if not original or not original.from_user or original.from_user.id != query.from_user.id:
+            await query.answer("Перешлите трек боту ещё раз.", show_alert=True)
+            return
+        audio = forwarded_track(original)
+        if not audio or (audio.file_size and audio.file_size > TELEGRAM_DOWNLOAD_LIMIT):
+            await query.answer("Нужно переслать аудио до 20 МБ.", show_alert=True)
+            return
+        if not await authorize(query.message, bot, query.from_user.id, notify=False):
+            await query.answer("Проверьте подписку на каналы и попробуйте ещё раз.", show_alert=True)
+            return
+        track_id = save_track(db, audio, shareable=False)
+    elif audio:
         track_id = save_track(db, audio)
     elif identifier:
         track_id = int(identifier)
-        if not db.execute("SELECT 1 FROM tracks WHERE id = ?", (track_id,)).fetchone():
+        if not db.execute("SELECT 1 FROM tracks WHERE id = ? AND shareable = 1", (track_id,)).fetchone():
             await query.answer("Трек не найден. Скачайте его заново.", show_alert=True)
             return
     else:
