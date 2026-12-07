@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from dataclasses import dataclass
@@ -124,10 +125,23 @@ def source_error(errors):
     return "Источник не отдал файл. Проверьте доступность публикации."
 
 
+def js_runtime():
+    """YouTube needs a JS runtime for its challenges; Deno ships in the venv via pip."""
+    data = os.getenv("DATA_DIR")
+    if data:
+        os.environ.setdefault("DENO_DIR", str(Path(data) / "deno"))
+    os.environ.setdefault("DENO_NO_UPDATE_CHECK", "1")
+    bundled = Path(sys.executable).with_name("deno")
+    if bundled.exists():
+        return f"deno:{bundled}"
+    found = shutil.which("deno")
+    return f"deno:{found}" if found else "node"
+
+
 def ytdlp():
     return (sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-warnings",
             "--compat-options", "no-certifi", "--no-cache-dir", "--socket-timeout", "15", "--retries", "1",
-            "--js-runtimes", "node", "--no-progress")
+            "--js-runtimes", js_runtime(), "--no-progress")
 
 
 async def gallery_info(url):
