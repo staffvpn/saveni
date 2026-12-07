@@ -15,7 +15,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     ChatMemberUpdated, ChosenInlineResult, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
     InlineQuery, InlineQueryResultArticle, InlineQueryResultCachedAudio, InlineQueryResultsButton,
@@ -27,7 +27,6 @@ from webapp import (
     PlaylistServer, TELEGRAM_DOWNLOAD_LIMIT, add_to_playlist, init_playlists, playlist_audio_suffix,
     save_track, track_by_file,
 )
-from music_catalog import recommended_track
 from media import (
     audio_cover, GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
     best_matches, collection_items, collection_track, is_collection, find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
@@ -597,25 +596,6 @@ async def add_bot_to_group(message, bot):
             text=ADD_GROUP, url=f"https://t.me/{username}?startgroup=true",
         )]]),
     )
-
-
-@router.message(CommandStart(deep_link=True, magic=F.args.regexp(r"^rec_[0-9]{1,15}$")),
-                F.chat.type == ChatType.PRIVATE)
-async def search_recommendation(message, bot, command: CommandObject):
-    user_id = message.from_user.id
-    if not await authorize(message, bot, user_id):
-        return
-
-    async def lookup(directory):
-        try:
-            track = await recommended_track(int(command.args.removeprefix("rec_")))
-        except (aiohttp.ClientError, TimeoutError, ValueError):
-            raise MediaError("Каталог временно недоступен. Попробуйте позже.") from None
-        if not track:
-            raise MediaError("Трек не нашёлся в каталоге.")
-        await show_song_choices(message, user_id, f"{track['artist']} {track['title']}")
-
-    await perform(message, user_id, lookup, "search")
 
 
 @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)

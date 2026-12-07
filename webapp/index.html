@@ -114,7 +114,6 @@
   .sheet label { font-size: 14px; }
   .sheet .choice { display: block; width: 100%; padding: 12px; margin-bottom: 6px; border-radius: 12px;
     background: var(--raise); text-align: left; overflow-wrap: anywhere; }
-  .sheet a.choice { text-decoration: none; color: var(--ink); }
   .sheet p { color: var(--soft); font-size: 14px; }
   .sheet .danger { color: #b12838; }
   [data-theme="dark"] .sheet .danger { color: #ff8290; }
@@ -210,7 +209,6 @@
 <div class="collection-tools">
   <button class="chip action" id="addTracks" hidden>Добавить треки</button>
   <button class="chip action" id="playCollection" hidden>Слушать</button>
-  <button class="chip action" id="recommend" hidden>Рекомендации</button>
 </div>
 <input class="search" id="search" placeholder="Поиск по плейлисту" autocomplete="off" hidden>
 <ol id="list" hidden></ol>
@@ -416,7 +414,6 @@ function renderList() {
   $("search").hidden = visible.length < 7;
   $("addTracks").hidden = !selectedAlbum;
   $("playCollection").hidden = !visible.length || queueAlbum === selectedAlbum;
-  $("recommend").hidden = !visible.some((track) => track.performer);
   const t0 = current(), q = query.trim().toLowerCase();
   const list = $("list"); list.innerHTML = "";
   visible.forEach((t) => {
@@ -637,37 +634,6 @@ async function addToCollection(albumId, trackIds) {
   finally { adding = false; }
 }
 
-async function showRecommendations() {
-  const body = openSheet("Рекомендации");
-  const list = document.createElement("div");
-  list.className = "choice-list";
-  const note = document.createElement("p");
-  note.textContent = "Ищу другие треки сохранённых исполнителей…";
-  body.append(note, list);
-  try {
-    const data = await api("api/recommendations?album_id=" + selectedAlbum);
-    note.textContent = data.tracks.length ? "Нажмите на трек, чтобы найти его в боте."
-                                         : "Не нашёл других треков этих исполнителей.";
-    for (const track of data.tracks) {
-      const link = document.createElement("a");
-      link.href = track.url; link.className = "choice";
-      const title = document.createElement("div");
-      title.className = "t"; title.textContent = track.title;
-      const artist = document.createElement("div");
-      artist.className = "a"; artist.textContent = track.artist;
-      link.append(title, artist);
-      if (tg?.openTelegramLink) {
-        link.addEventListener("click", (event) => {
-          try { tg.openTelegramLink(link.href); } catch { return; }
-          event.preventDefault();
-          tg.close();
-        });
-      }
-      list.append(link);
-    }
-  } catch { note.textContent = "Рекомендации пока недоступны. Попробуйте позже."; }
-}
-
 /* ---------- events ---------- */
 const seek = $("seek");
 let seeking = false;
@@ -689,7 +655,6 @@ $("playCollection").addEventListener("click", () => {
   if (track) { startFrom(track.id); window.scrollTo({ top: 0, behavior: "smooth" }); }
 });
 $("addTracks").addEventListener("click", pickTracks);
-$("recommend").addEventListener("click", showRecommendations);
 $("closeSheet").addEventListener("click", closeSheet);
 $("repeat").addEventListener("click", () => {
   tap(); repeat = { off: "all", all: "one", one: "off" }[repeat]; store.set("repeat", repeat);

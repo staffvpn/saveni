@@ -5,7 +5,7 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY bot.py media.py music_catalog.py webapp.py ./
+COPY bot.py media.py webapp.py ./
 COPY webapp ./webapp
 RUN useradd --system --create-home saveni && mkdir /data && chown saveni /data
 USER saveni

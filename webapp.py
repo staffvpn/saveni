@@ -19,7 +19,6 @@ from urllib.parse import parse_qsl
 import aiohttp
 from aiohttp import web
 from aiogram.exceptions import TelegramAPIError
-from music_catalog import recommend_tracks
 
 PAGE = Path(__file__).with_name("webapp") / "index.html"
 CACHE_LIMIT = 3 * 1024 * 1024 * 1024
@@ -255,30 +254,6 @@ class PlaylistServer:
                 self.db.execute("DELETE FROM playlist WHERE user_id = ? AND track_id = ?", (user_id, track_id))
         return web.json_response({"ok": True})
 
-    async def recommendations(self, request):
-        user_id = self.user(request)
-        try:
-            album_id = int(request.query.get("album_id", "0"))
-        except ValueError:
-            raise web.HTTPBadRequest() from None
-        self.require_album(user_id, album_id)
-        rows = self.db.execute(f"""
-            WITH collections AS ({USER_COLLECTIONS})
-            SELECT album_id, performer, title FROM collections
-            JOIN tracks ON tracks.id = collections.track_id ORDER BY collections.added_at DESC
-        """, (user_id, user_id)).fetchall()
-        seeds = [artist for collection_id, artist, _ in rows if collection_id == album_id]
-        saved = [(artist, title) for _, artist, title in rows]
-        try:
-            tracks = await recommend_tracks(seeds, saved)
-        except (aiohttp.ClientError, TimeoutError, ValueError):
-            raise web.HTTPBadGateway() from None
-        if tracks:
-            username = (await self.bot.me()).username
-            for track in tracks:
-                track["url"] = f"https://t.me/{username}?start=rec_{track['id']}"
-        return web.json_response({"tracks": tracks})
-
     def check_link(self, request):
         try:
             track_id = int(request.match_info["track"])
@@ -363,7 +338,6 @@ class PlaylistServer:
         app.router.add_get("/api/playlist", self.playlist)
         app.router.add_post("/api/albums", self.create_album)
         app.router.add_post("/api/albums/tracks", self.add_tracks)
-        app.router.add_get("/api/recommendations", self.recommendations)
         app.router.add_post("/api/remove", self.remove)
         app.router.add_get("/audio/{track}", self.audio)
         app.router.add_get("/cover/{track}", self.cover)
