@@ -30,15 +30,35 @@ async def main():
     print("env:", sorted(key for key in os.environ if "PROXY" in key.upper() or key.startswith(("DATA", "DENO"))))
     print("js runtime:", media.js_runtime())
     media.run = logged_run
+    import random
+    import aiohttp
+    urls = []
     for url in sys.argv[1:]:
+        if "/playlist/" in url:
+            kind, ident = media.spotify_reference(url)
+            async with aiohttp.ClientSession(trust_env=True) as session:
+                tracks = media.find_track_list(await media.spotify_embed(session, kind, ident)) or []
+            ids = [t.get("uri", "").split(":")[-1] for t in tracks if isinstance(t, dict) and t.get("uri")]
+            urls += [f"https://open.spotify.com/track/{i}" for i in random.sample(ids, min(4, len(ids)))]
+        else:
+            urls.append(url)
+    ok = 0
+    for url in urls:
         found = media.find_link(url)
+        if not found:
+            print("LINK", url, "not recognised")
+            continue
         print("LINK", url, found)
         with tempfile.TemporaryDirectory() as work:
             try:
                 files, _ = await asyncio.wait_for(media.fetch(found[0], found[1], Path(work), "audio"), 300)
                 print("  OK", [f"{p.name}:{p.stat().st_size}" for p in files])
+                ok += bool(files)
             except Exception as error:
                 print("  FAILED", type(error).__name__, error)
+
+
+    print(f"TOTAL {ok} of {len(urls)}")
 
 
 asyncio.run(main())
