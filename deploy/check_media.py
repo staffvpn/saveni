@@ -125,10 +125,27 @@ async def check_playlists():
 
 
 async def youtube_diag():
-    from media import js_runtime
-    import subprocess, sys
-    version = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"], capture_output=True, text=True).stdout.strip()
-    return f"yt-dlp {version}; JS runtime {js_runtime()}"
+    from media import js_runtime, spotify_reference, spotify_track_info, best_matches, ytdlp
+    import subprocess, sys, aiohttp, tempfile
+    out = [f"JS {js_runtime()}"]
+    url = "https://open.spotify.com/track/314Yxdn9TQRryVBrhzHl9C"
+    kind, ident = spotify_reference(url)
+    async with aiohttp.ClientSession(trust_env=True) as session:
+        title, artist = await spotify_track_info(session, url, ident)
+    out.append(f"SPOTIFY {artist} - {title}")
+    candidates = await best_matches(f"{artist} {title}", 6)
+    for link, source, name, performer in candidates[:4]:
+        if source != "youtube":
+            out.append(f"CAND {source} {name}|{performer}")
+            continue
+        with tempfile.TemporaryDirectory() as work:
+            r = subprocess.run([*ytdlp(), "--paths", work, "-o", "%(id)s.%(ext)s", "--no-playlist", "--max-filesize", "49M",
+                                "-f", "bestaudio[format_id!*=preview]/best[format_id!*=preview]", "-x", "--audio-format", "mp3",
+                                "--", link], capture_output=True, text=True, timeout=180)
+            files = [p.name for p in Path(work).iterdir()]
+        err = " | ".join(l for l in r.stderr.splitlines() if "ERROR" in l or "WARN" in l)[-500:]
+        out.append(f"YT {name}|{performer} exit {r.returncode} files {files} {err}")
+    return " /// ".join(out)
 
 
 async def main():
