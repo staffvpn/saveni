@@ -5,3 +5,4 @@ gallery-dl
 shazamio~=0.9.0
 yandex-music~=3.2.3
 deno
+curl_cffi

@@ -1047,7 +1047,8 @@ async def search_song_updates(query):
 
 VERSION_WORDS = {"remix", "cover", "live", "karaoke", "караоке", "instrumental", "инструментал",
                  "минус", "slowed", "sped", "speed", "nightcore", "8d", "reverb", "bass", "boosted",
-                 "acoustic", "кавер", "ремикс", "edit", "mashup", "type", "beat", "лайв"}
+                 "acoustic", "кавер", "ремикс", "edit", "mashup", "type", "beat", "лайв",
+                 "ringtone", "рингтон", "preview", "snippet", "teaser", "tutorial", "reaction", "8bit"}
 SOURCE_BONUS = {"yandex": 0.3, "vk_music": 0.25, "youtube": 0.1, "soundcloud": 0.0, "archive": -0.3}
 
 
@@ -1064,6 +1065,8 @@ def match_score(query, title, artist, source):
     if source == "youtube":
         if "audio" in lowered or "- topic" in artist.casefold():
             score += 0.08
+        if re.search(r"lyric|текст|sped|nightcore", f"{lowered} {artist.casefold()}"):
+            score -= 0.12
         if re.search(r"\b(video|клип|lyric|текст)\b", lowered):
             score -= 0.05
     return score + SOURCE_BONUS.get(source, 0)
