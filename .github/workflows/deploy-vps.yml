@@ -4,7 +4,7 @@ on:
     inputs:
       phase:
         type: choice
-        options: [prepare, update, verify, yandex, admin, webapp, deliver, activate]
+        options: [prepare, update, verify, yandex, admin, webapp, diag, deliver, activate]
         required: true
       host:
         description: VPS IPv4 address for prepare
@@ -39,7 +39,7 @@ jobs:
           retention-days: 1
 
   deploy:
-    if: inputs.phase == 'prepare' || inputs.phase == 'update' || inputs.phase == 'verify' || inputs.phase == 'yandex' || inputs.phase == 'admin' || inputs.phase == 'webapp'
+    if: inputs.phase == 'prepare' || inputs.phase == 'update' || inputs.phase == 'verify' || inputs.phase == 'yandex' || inputs.phase == 'admin' || inputs.phase == 'webapp' || inputs.phase == 'diag'
     runs-on: ubuntu-latest
     timeout-minutes: 18
     permissions:
@@ -212,6 +212,28 @@ jobs:
           sleep 6
           systemctl is-active --quiet saveni
           journalctl -u saveni --since '12 seconds ago' --no-pager -o cat | grep 'Run polling for bot @savenibot'
+          REMOTE
+            exit 0
+          fi
+          if [[ "$PHASE" == diag ]]; then
+            "${ssh_cmd[@]}" bash -s -- "$GITHUB_SHA" <<'REMOTE'
+          set -uo pipefail
+          cd /opt/saveni
+          echo "== HEAD $(git rev-parse --short HEAD)"
+          echo "== journal (last 4h, warnings)"
+          journalctl -u saveni --since "-4h" --no-pager -o short-iso |
+            grep -viE "Update id=.* is handled" | grep -iE "warn|error|fail|exception|traceback" |
+            sed -E 's/[0-9]{8,12}:[A-Za-z0-9_-]{30,}/[redacted]/g' | tail -40
+          git fetch -q origin main
+          git show "$1:deploy/diag_song.py" > /tmp/diag_song.py
+          chmod 644 /tmp/diag_song.py
+          echo "== service-environment run"
+          timeout 900 systemd-run --quiet --wait --pipe --collect -p User=saveni -p Group=saveni \
+            -p EnvironmentFile=/etc/saveni/bot.env -p WorkingDirectory=/opt/saveni \
+            /opt/saveni/.venv/bin/python -u /tmp/diag_song.py \
+            https://open.spotify.com/track/314Yxdn9TQRryVBrhzHl9C \
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 2>&1 |
+            sed -E 's/[0-9]{8,12}:[A-Za-z0-9_-]{30,}/[redacted]/g'
           REMOTE
             exit 0
           fi
