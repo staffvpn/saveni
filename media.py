@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -373,14 +374,25 @@ async def download_ytdlp(url, directory, audio=False, height=None, playlist=Fals
         ceiling = height or 1080
         options += ["-f", f"bv*[height<={ceiling}]+ba/b[height<={ceiling}]/b[height<=?{ceiling}]",
                     "--merge-output-format", "mp4"]
+    wanted = lambda: [path for path in ready_files(directory) if not audio or path.suffix.lower() == ".mp3"]
     try:
         await run(*ytdlp(), *options, "--", url, timeout=timeout, allow_failure=not explain_failure)
-    except MediaError:
-        files = [path for path in ready_files(directory) if not audio or path.suffix.lower() == ".mp3"]
-        if not files:
+    except MediaError as error:
+        if wanted():
+            return wanted()
+        if not is_youtube(url):
             raise
-        return files
-    return [path for path in ready_files(directory) if not audio or path.suffix.lower() == ".mp3"]
+        logging.warning("YouTube download failed, retrying with other clients: %s: %s", url, error)
+    if not wanted() and is_youtube(url):
+        # YouTube sometimes refuses one player client; the TV and mobile web clients often still work.
+        await run(*ytdlp(), "--extractor-args", "youtube:player_client=tv,web_safari,mweb", *options,
+                  "--", url, timeout=timeout, allow_failure=not explain_failure)
+    return wanted()
+
+
+def is_youtube(url):
+    host = (urlsplit(url).hostname or "").removeprefix("www.").removeprefix("m.")
+    return host in {"youtube.com", "youtu.be", "music.youtube.com"}
 
 
 def ready_files(directory):
@@ -1080,6 +1092,39 @@ def recording_key(title, artist):
     return tuple(" ".join(re.findall(r"[^\W_]+", part.casefold())) for part in (artist, track))
 
 
+NOISE_WORDS = {"feat", "ft", "featuring", "official", "audio", "video", "lyric", "lyrics", "album", "track",
+               "music", "hd", "hq", "4k", "remaster", "remastered", "version", "the", "a", "и", "песня"}
+
+
+TRANSLIT = str.maketrans({"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",
+                          "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
+                          "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "ts",
+                          "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu",
+                          "я": "ya"})
+
+
+def song_words(text):
+    """Words in one script, so Мияги and Miyagi compare equal."""
+    words = set(re.findall(r"[^\W_]+", text.casefold())) - NOISE_WORDS
+    return {word.translate(TRANSLIT) for word in words}
+
+
+def same_song(title, artist, other_title, other_artist):
+    """Loose match: every word of the core title, an artist word, and no remix or cover tags."""
+    core = re.split(r"\s*[(\[]|\s+(?:feat|ft|featuring)\.?\s", title, maxsplit=1, flags=re.I)[0]
+    wanted = song_words(core) or song_words(title)
+    found = song_words(f"{other_title} {other_artist}")
+    if not wanted or not wanted <= found:
+        return False
+    if artist:
+        names = song_words(re.split(r",|&|\s+(?:feat|ft|x)\.?\s", artist, maxsplit=1, flags=re.I)[0])
+        if names and not names & found:
+            return False
+    versions = {word.translate(TRANSLIT) for word in VERSION_WORDS}
+    extra = (found & versions) - song_words(f"{title} {artist}")
+    return not extra
+
+
 @dataclass(frozen=True)
 class RecognizedTrack:
     title: str
@@ -1115,20 +1160,24 @@ async def fetch_song(selected, directory, alternatives=()):
         folder = directory / f"source-{len(attempted)}"
         folder.mkdir()
         try:
-            async with asyncio.timeout(60):
+            async with asyncio.timeout(90):
                 files, _ = await fetch(link, provider, folder, "audio")
         except TimeoutError:
+            logging.warning("Song source timed out: %s %s", provider, link)
             return None, "Источник слишком долго отвечает."
         except MediaError as error:
+            logging.warning("Song source failed: %s %s: %s", provider, link, error)
             return None, str(error)
         path = next((file for file in files if file.suffix.lower() == ".mp3"), None)
+        if not path:
+            logging.warning("Song source gave no MP3: %s %s", provider, link)
         return path, "Источник не выдал полный MP3."
 
     async def try_alternatives(candidates):
         for link, provider, name, performer in candidates:
-            if len(attempted) >= 4:
+            if len(attempted) >= 6:
                 break
-            if link in attempted or recording_key(name, performer) != key:
+            if link in attempted or not same_song(title, artist, name, performer):
                 continue
             path, _ = await attempt(link, provider)
             if path:
@@ -1138,12 +1187,12 @@ async def fetch_song(selected, directory, alternatives=()):
     path, error = await attempt(url, source)
     if path:
         return path, url
-    if all(key):
+    if key[1]:
         if result := await try_alternatives(alternatives):
             return result
-        if len(attempted) < 4:
+        if len(attempted) < 6:
             try:
-                candidates = await search_songs(" ".join(key))
+                candidates = await best_matches(" ".join(filter(None, key)), 12)
             except MediaError:
                 candidates = []
             if result := await try_alternatives(candidates):
@@ -1360,8 +1409,10 @@ async def spotify_tracks(url, directory):
         name = f"{artist} {title}".strip()
         key = recording_key(title, artist)
         candidates = await best_matches(name, 20)
-        matches = [entry for entry in candidates if recording_key(*entry[2:])[1] == key[1]
-                   and (not artist or recording_key(*entry[2:])[0] == key[0])]
+        matches = [entry for entry in candidates if same_song(title, artist, entry[2], entry[3])]
+        if not matches:
+            logging.warning("Spotify track without copies: %s — %s; candidates %s", artist, title,
+                            [(entry[1], entry[2], entry[3]) for entry in candidates[:6]])
         if not matches:
             raise MediaError(f"Нашёл в Spotify «{title}». Доступную для скачивания копию этой записи не нашёл.")
         file, _ = await fetch_song(matches[0], directory, matches[1:])
