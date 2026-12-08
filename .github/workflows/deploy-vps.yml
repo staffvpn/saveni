@@ -232,7 +232,7 @@ jobs:
             -p EnvironmentFile=/etc/saveni/bot.env -p WorkingDirectory=/opt/saveni \
             /opt/saveni/.venv/bin/python -u /tmp/diag_song.py \
             https://open.spotify.com/track/314Yxdn9TQRryVBrhzHl9C \
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 2>&1 |
+            https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M https://open.spotify.com/playlist/37i9dQZEVXbL8l7ra5vVdB 2>&1 |
             sed -E 's/[0-9]{8,12}:[A-Za-z0-9_-]{30,}/[redacted]/g'
           REMOTE
             exit 0
