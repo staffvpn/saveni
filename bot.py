@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import aiohttp
+from yarl import URL
 
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram import Bot, Dispatcher, F, Router
@@ -29,7 +30,8 @@ from webapp import (
 )
 from media import (
     audio_cover, GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
-    best_matches, match_score, collection_items, collection_track, is_collection, find_link, identify, inspect, inspect_gallery, inspect_telegram, published_music_title,
+    best_matches, match_score, collection_items, collection_track, is_collection, find_link, identify,
+    inspect, inspect_gallery, inspect_telegram, identify_post, fetch_music_link, fit_playlist, has_extra_edition,
     fetch_recognized_track, fetch_song, search_song_updates, SEARCH_SOURCES,
 )
 
@@ -45,6 +47,7 @@ inline_offers = {}
 collections = {}
 bot_username = "savenibot"
 db = None
+server = None
 
 HELP = "Как пользоваться"
 PLAYLIST = "Мой плейлист"
@@ -316,16 +319,32 @@ def count_files(amount):
         db.execute("UPDATE file_counter SET sent = sent + ? WHERE id = 1", (amount,))
 
 
-async def send_file(message, path):
+async def cache_upload(audio, path):
+    if server:
+        try:
+            await server.cache_upload(audio, path)
+        except OSError:
+            logging.warning("Could not cache audio locally, using Telegram on first play")
+
+
+async def send_file(message, path, *, track=None):
     if path.stat().st_size > MAX_UPLOAD:
-        return
+        raise MediaError("Этот файл больше 49 МБ.")
     upload = FSInputFile(path)
     suffix = path.suffix.lower()
     try:
         if suffix == ".mp3":
             cover = await audio_cover(path)
-            sent = await message.reply_audio(upload, caption=SIGNATURE, reply_markup=playlist_markup(),
-                                             thumbnail=FSInputFile(cover) if cover else None)
+            playable = await fit_playlist(path, TELEGRAM_DOWNLOAD_LIMIT)
+            sent = await message.reply_audio(
+                FSInputFile(playable or path), caption=SIGNATURE,
+                title=track.title[:64] if track else None, performer=track.artist[:64] if track else None,
+                reply_markup=playlist_markup() if playable else None,
+                thumbnail=FSInputFile(cover) if cover else None,
+            )
+            if playable and sent.audio:
+                save_track(db, sent.audio)
+                await cache_upload(sent.audio, playable)
             count_files(1)
             return sent
         elif suffix == ".mp4":
@@ -370,19 +389,45 @@ async def send_files(message, files):
         await send_file(message, path)
 
 
-async def send_track_result(message, user_id, sample, directory):
-    track = await identify(sample, audd_token, directory)
-    if not track:
-        await message.reply("Не удалось узнать трек по этому фрагменту.")
-        return False
+def recognition_key(track):
+    return f"recognized:{track.url or track.name.casefold()}"
+
+
+def recognition_buttons(message, user_id, track, *, track_id=None):
     code = register_offer(message, user_id, {"recognized_mp3": track, "recognized_save": track})
-    markup = keyboard([[
-        InlineKeyboardButton(text="Скачать MP3", callback_data=f"media:{code}:recognized_mp3"),
-        InlineKeyboardButton(text="В плейлист", callback_data=f"media:{code}:recognized_save"),
-    ]])
+    buttons = [InlineKeyboardButton(text="Скачать MP3", callback_data=f"media:{code}:recognized_mp3")]
+    if track_id is None:
+        buttons.append(InlineKeyboardButton(text="В плейлист", callback_data=f"media:{code}:recognized_save"))
+    elif webapp_url and message.chat.type == ChatType.PRIVATE:
+        target = str(URL(webapp_url).update_query(track=track_id))
+        buttons.append(InlineKeyboardButton(text="Слушать", web_app=WebAppInfo(url=target)))
+    return keyboard([buttons])
+
+
+async def send_track_result(message, user_id, track, directory, *, auto_save=False):
+    if not track:
+        await message.reply("Не распознал песню. Пришлите фрагмент на 10–15 секунд, где музыку слышно без речи.")
+        return False
     text = "\n".join(filter(None, (track.name, track.url)))
-    await message.reply(f"{text}\n\n{SIGNATURE}", reply_markup=markup)
-    return True
+    if not auto_save:
+        await message.reply(f"{text}\n\n{SIGNATURE}", reply_markup=recognition_buttons(message, user_id, track))
+        return True
+
+    status = await message.reply(f"{text}\n\nИщу полную запись для плейлиста…")
+    track_id = None
+    try:
+        async with asyncio.timeout(260):
+            track_id, result = await save_recognized(message.bot, user_id, track, directory)
+    except MediaError as error:
+        result = str(error)
+    except (TimeoutError, TelegramAPIError, aiohttp.ClientError):
+        result = "Загрузка прервалась. Нажмите «В плейлист», чтобы повторить."
+    markup = recognition_buttons(message, user_id, track, track_id=track_id)
+    try:
+        await status.edit_text(f"{text}\n\n{result}", reply_markup=markup)
+    except TelegramAPIError:
+        await message.reply(f"{text}\n\n{result}", reply_markup=markup)
+    return track_id is not None
 
 
 async def perform(message, user_id, job, source=None):
@@ -436,113 +481,115 @@ def song_label(title, artist, source):
 
 async def search_and_send(message, user_id, text, directory):
     """A song name gets the single closest recording; other versions wait behind a button."""
-    ranked = await best_matches(text, limit=9)
-    if not ranked:
-        raise MediaError("Ничего не нашлось. Попробуйте написать исполнителя и название песни.")
+    key = "query:" + " ".join(text.casefold().split())
+    try:
+        ranked = await best_matches(text, limit=9)
+    except MediaError:
+        if await send_cached(message, key, playlist_markup()):
+            return
+        raise
     actions = {f"song{index}": entry for index, entry in enumerate(ranked)}
     actions["versions"] = text
     code = register_offer(message, user_id, actions)
+    if has_extra_edition(text, ranked[0]):
+        await show_versions(message, code, actions, include_first=True)
+        return
     rows = playlist_markup().inline_keyboard
     if len(ranked) > 1:
         rows = rows + [[InlineKeyboardButton(text="Другие версии", callback_data=f"media:{code}:versions")]]
     url = ranked[0][0]
-    if file_id := cached_audio(url):
-        try:
-            await message.reply_audio(file_id, caption=SIGNATURE, reply_markup=keyboard(rows))
-            count_files(1)
+    if file_id := await send_cached(message, url, keyboard(rows)):
+        remember_audio(file_id, key)
+        return
+    try:
+        path, actual_url = await fetch_song(ranked[0], directory, ranked[1:])
+    except MediaError:
+        if await send_cached(message, key, keyboard(rows)):
             return
-        except TelegramBadRequest:
-            logging.info("Cached audio rejected by Telegram, reloading")
-    path, actual_url = await fetch_song(ranked[0], directory, tuple(ranked))
+        if len(ranked) == 1:
+            raise
+        await show_versions(message, code, actions)
+        return False
     sent = await send_file(message, path)
     if not sent or not sent.audio:
         raise MediaError("Не удалось отправить MP3 в Telegram.")
-    remember_audio(sent.audio.file_id, url, actual_url)
+    if not track_by_file(db, sent.audio.file_id):
+        return
+    remember_audio(sent.audio.file_id, url, actual_url, key)
     try:
         await sent.edit_reply_markup(reply_markup=keyboard(rows))
     except TelegramAPIError:
         pass
 
 
-async def show_versions(message, code, actions):
+async def show_versions(message, code, actions, *, include_first=False):
     buttons = [[InlineKeyboardButton(text=song_label(entry[2], entry[3], entry[1]),
                                      callback_data=f"media:{code}:{key}")]
-               for key, entry in actions.items() if key.startswith("song") and key != "song0"]
-    await message.reply("Другие версии этой песни:", reply_markup=keyboard(buttons))
+               for key, entry in actions.items() if key.startswith("song") and (include_first or key != "song0")]
+    await message.reply("Выберите версию песни.", reply_markup=keyboard(buttons))
 
 
 async def deliver_song(message, user_id, selected, alternatives):
     url, source, _, _ = selected
 
     async def job(directory):
-        if file_id := cached_audio(url):
-            try:
-                await message.reply_audio(file_id, caption=SIGNATURE, reply_markup=playlist_markup())
-            except TelegramBadRequest:
-                logging.info("Cached audio rejected by Telegram, reloading")
-            else:
-                count_files(1)
-                return
+        if await send_cached(message, url, playlist_markup()):
+            return
         path, actual_url = await fetch_song(selected, directory, alternatives)
         sent = await send_file(message, path)
         if not sent or not sent.audio:
             raise MediaError("Не удалось отправить MP3 в Telegram.")
-        remember_audio(sent.audio.file_id, url, actual_url)
+        if track_by_file(db, sent.audio.file_id):
+            remember_audio(sent.audio.file_id, url, actual_url)
 
     await perform(message, user_id, job, "vk" if source.startswith("vk") else source)
 
 
-async def deliver_recognized_track(message, bot, user_id, track, *, to_playlist):
-    cache_key = f"recognized:{track.url or track.name.casefold()}"
-
-    async def confirm(track_id):
-        added = add_to_playlist(db, user_id, track_id)
-        await message.reply("Добавлено в «Мой плейлист»." if added else "Этот трек уже в плейлисте.")
-
-    async def job(directory):
-        file_id = cached_audio(cache_key)
-        if file_id and to_playlist:
-            track_id = track_by_file(db, file_id)
-            if track_id:
-                await confirm(track_id)
-                return
-        elif file_id:
-            try:
-                await message.reply_audio(file_id, caption=SIGNATURE, reply_markup=playlist_markup())
-            except TelegramBadRequest:
-                logging.info("Cached recognized audio rejected by Telegram, reloading")
-            else:
-                count_files(1)
-                return
-
+async def save_recognized(bot, user_id, track, directory):
+    key = recognition_key(track)
+    file_id = cached_audio(key)
+    track_id = track_by_file(db, file_id) if file_id else None
+    if not track_id:
         path, actual_url = await fetch_recognized_track(track, directory)
-        fits_playlist = path.stat().st_size <= TELEGRAM_DOWNLOAD_LIMIT
-        if to_playlist and not fits_playlist:
-            raise MediaError("Файл больше 20 МБ. Его можно скачать кнопкой «Скачать MP3».")
+        playable = await fit_playlist(path, TELEGRAM_DOWNLOAD_LIMIT)
+        if not playable:
+            raise MediaError("Запись слишком длинная для плеера. Её можно скачать кнопкой «Скачать MP3».")
         cover = await audio_cover(path)
-        metadata = {"title": track.title[:64], "performer": track.artist[:64] or None,
-                    "thumbnail": FSInputFile(cover) if cover else None}
+        try:
+            sent = await bot.send_audio(
+                user_id, FSInputFile(playable), title=track.title[:64], performer=track.artist[:64] or None,
+                thumbnail=FSInputFile(cover) if cover else None, disable_notification=True,
+            )
+        except TelegramForbiddenError:
+            raise MediaError(f"Откройте @{bot_username} в личном чате и нажмите «Старт».") from None
+        try:
+            if not sent.audio:
+                raise MediaError("Telegram не принял запись как аудио. Попробуйте другую ссылку.")
+            track_id = save_track(db, sent.audio)
+            remember_audio(sent.audio.file_id, key, actual_url)
+            await cache_upload(sent.audio, playable)
+        finally:
+            try:
+                await bot.delete_message(user_id, sent.message_id)
+            except TelegramAPIError:
+                pass
+    added = add_to_playlist(db, user_id, track_id)
+    return track_id, "Добавлено в «Мой плейлист»." if added else "Этот трек уже в плейлисте."
+
+
+async def deliver_recognized_track(message, bot, user_id, track, *, to_playlist):
+    async def job(directory):
         if to_playlist:
-            try:
-                sent = await bot.send_audio(user_id, FSInputFile(path), disable_notification=True, **metadata)
-            except TelegramForbiddenError:
-                raise MediaError(f"Откройте @{bot_username} в личном чате и нажмите «Старт».") from None
-            try:
-                track_id = save_track(db, sent.audio)
-                remember_audio(sent.audio.file_id, cache_key)
-                await confirm(track_id)
-            finally:
-                try:
-                    await bot.delete_message(user_id, sent.message_id)
-                except TelegramAPIError:
-                    pass
-        else:
-            sent = await message.reply_audio(FSInputFile(path), caption=SIGNATURE,
-                                             reply_markup=playlist_markup() if fits_playlist else None, **metadata)
-            if fits_playlist:
-                save_track(db, sent.audio)
-                remember_audio(sent.audio.file_id, cache_key, actual_url)
-            count_files(1)
+            track_id, result = await save_recognized(bot, user_id, track, directory)
+            await message.reply(result, reply_markup=recognition_buttons(message, user_id, track, track_id=track_id))
+            return
+        key = recognition_key(track)
+        if await send_cached(message, key, playlist_markup()):
+            return
+        path, actual_url = await fetch_recognized_track(track, directory)
+        sent = await send_file(message, path, track=track)
+        if sent and sent.audio and track_by_file(db, sent.audio.file_id):
+            remember_audio(sent.audio.file_id, key, actual_url)
 
     await perform(message, user_id, job, "recognition")
 
@@ -594,7 +641,7 @@ async def deliver_collection(message, user_id, url, source):
                     try:
                         await send_file(message, track)
                         sent += 1
-                    except TelegramAPIError:
+                    except (TelegramAPIError, MediaError, TimeoutError):
                         failed += 1
         summary = f"Готово: отправлено {sent} из {len(items)}."
         if failed:
@@ -633,34 +680,15 @@ async def process_link(message, user_id, url, source, action):
         await deliver_collection(message, user_id, url, source)
         return
     async def job(directory):
-        fallback = action == "audio" and source in {"vk_music", "yandex"}
-        try:
-            files, description = await fetch(url, source, directory, action)
-        except (MediaError, TimeoutError):
-            if not fallback:
-                raise
-            files, description = [], ""
-        if fallback and not files:
-            text = await published_music_title(url, source)
-            if not text:
-                raise MediaError("Площадка не отдала файл или название. Напишите название и исполнителя одним сообщением — поищу MP3.")
-            # One closest recording instead of a list: try the best matches in turn.
-            try:
-                candidates = await best_matches(text)
-            except MediaError:
-                candidates = []
-            for index, (candidate, candidate_source, _, _) in enumerate(candidates):
-                folder = directory / f"match-{index}"
-                folder.mkdir()
-                try:
-                    files, _ = await fetch(candidate, candidate_source, folder, "audio")
-                except (MediaError, TimeoutError):
-                    continue
-                files = [path for path in files if path.suffix.lower() == ".mp3"][:1]
-                if files:
-                    await send_files(message, files)
-                    return True
-            raise MediaError(f"Распознал запись — {text}. Доступной версии для скачивания не нашёл.")
+        if action == "recognize":
+            async with asyncio.timeout(140):
+                track = await identify_post(url, source, audd_token, directory)
+            return await send_track_result(message, user_id, track, directory, auto_save=source == "instagram")
+        if action == "audio" and source in MUSIC - {"spotify", "archive"}:
+            path = await fetch_music_link(url, source, directory)
+            await send_file(message, path)
+            return
+        files, description = await fetch(url, source, directory, action)
         if not files and not description:
             if action == "audio":
                 raise MediaError("Не удалось скачать MP3 для этой записи. Попробуйте другую версию.")
@@ -668,8 +696,6 @@ async def process_link(message, user_id, url, source, action):
                 raise MediaError("Видео не скачалось. Если ролик длинный, файл может быть больше 50 МБ — "
                                  "выберите качество ниже или скачайте звук.")
             raise MediaError("Не удалось получить файл выбранного типа из этой публикации.")
-        if action == "recognize":
-            return await send_track_result(message, user_id, files[0], directory)
         await send_files(message, files)
         for offset in range(0, len(description), 3500):
             await message.reply(f"{description[offset:offset + 3500]}\n\n{SIGNATURE}")
@@ -713,7 +739,8 @@ async def start(message, bot):
             "Telegram — посты публичных каналов: текст, фото и видео\n"
             "TikTok, Pinterest, VK, X/Twitter, Reddit\n"
             "SoundCloud, Яндекс Музыка, Spotify — треки и альбомы\n\n"
-            "Напишите название песни — найду MP3 на всех площадках.\n"
+            "Напишите название песни — поищу MP3 на нескольких площадках.\n"
+            "Для Instagram нажмите «Что за трек?» — узнаю песню и добавлю её в плейлист.\n"
             "В любом чате наберите @savenibot и название песни — трек отправится прямо туда.\n"
             "Пришлите голосовое, кружок или видео — узнаю трек. Его можно скачать или добавить в плейлист.\n"
             "Перешлите аудио из Telegram и нажмите «В плейлист».\n\n"
@@ -940,7 +967,8 @@ async def recognize_message(message, bot):
     async def job(directory):
         sample = directory / "sample"
         await bot.download(media, destination=sample)
-        return await send_track_result(message, message.from_user.id, sample, directory)
+        track = await identify(sample, audd_token, directory)
+        return await send_track_result(message, message.from_user.id, track, directory)
     await perform(message, message.from_user.id, job, "recognition")
 
 
@@ -980,7 +1008,7 @@ async def incoming(message, bot):
                 prompt, available = await inspect_gallery(url)
             choices = [(label, action) for label, action in (
                 ("Видео", "video"), ("Фото", "photos"), ("Текст", "text"),
-                ("Звук MP3", "audio"), ("Что за песня?", "recognize"),
+                ("Звук MP3", "audio"), ("Что за трек?", "recognize"),
             ) if action in available]
         else:
             prompt = await inspect(url, source)
@@ -991,6 +1019,8 @@ async def incoming(message, bot):
             elif source == "yandex" and "/track/" in url:
                 choices.append(("Обложка", "thumbnail"))
             available = {action for _, action in choices}
+        if source == "instagram" and "recognize" in available:
+            prompt += "\n«Что за трек?» — узнаю песню и добавлю полную запись в плейлист."
         code = register_offer(message, user_id, {action: (url, source, action) for action in available})
         buttons = [InlineKeyboardButton(text=label, callback_data=f"media:{code}:{action}")
                    for label, action in choices]
@@ -1004,6 +1034,20 @@ async def incoming(message, bot):
 def cached_audio(url):
     row = db.execute("SELECT file_id FROM audio_cache WHERE url = ?", (url,)).fetchone()
     return row[0] if row else None
+
+
+async def send_cached(message, key, markup):
+    file_id = cached_audio(key)
+    if not file_id or not track_by_file(db, file_id):
+        return False
+    try:
+        await message.reply_audio(file_id, caption=SIGNATURE, reply_markup=markup)
+    except TelegramBadRequest:
+        with db:
+            db.execute("DELETE FROM audio_cache WHERE file_id = ?", (file_id,))
+        return False
+    count_files(1)
+    return file_id
 
 
 def remember_audio(file_id, *urls):
@@ -1109,6 +1153,9 @@ async def add_track(query, bot):
             return
         track_id = save_track(db, audio, shareable=False)
     elif audio:
+        if audio.file_size and audio.file_size > TELEGRAM_DOWNLOAD_LIMIT:
+            await query.answer("Для плеера нужен файл до 20 МБ. Запросите трек у бота ещё раз.", show_alert=True)
+            return
         track_id = save_track(db, audio)
     elif identifier:
         track_id = int(identifier)
@@ -1152,12 +1199,15 @@ async def deliver_inline(chosen: ChosenInlineResult, bot):
         async with slots, asyncio.timeout(300):
             with TemporaryDirectory(prefix="saveni-") as directory:
                 track, actual_url = await fetch_song((url, source, title, artist), Path(directory))
+                playable = await fit_playlist(track, TELEGRAM_DOWNLOAD_LIMIT)
+                if not playable:
+                    raise MediaError("Эта запись слишком длинная для плеера. Скачайте её в личном чате с ботом.")
                 # An inline message can only take an already uploaded file, so the track
                 # goes through the user's chat with the bot first and is removed right away.
                 try:
                     cover = await audio_cover(track)
                     sent = await bot.send_audio(
-                        user_id, FSInputFile(track), title=title[:64] or None,
+                        user_id, FSInputFile(playable), title=title[:64] or None,
                         performer=artist[:64] or None, disable_notification=True,
                         thumbnail=FSInputFile(cover) if cover else None,
                     )
@@ -1165,8 +1215,9 @@ async def deliver_inline(chosen: ChosenInlineResult, bot):
                     await fail(f"Откройте @{bot_username} и нажмите «Старт», затем выберите трек ещё раз.")
                     record_request("inline", False)
                     return
-                file_id = sent.audio.file_id
                 track_id = save_track(db, sent.audio)
+                await cache_upload(sent.audio, playable)
+                file_id = sent.audio.file_id
                 try:
                     await bot.delete_message(user_id, sent.message_id)
                 except TelegramAPIError:
@@ -1210,7 +1261,7 @@ class EnvironmentSession(AiohttpSession):
 
 
 async def main():
-    global db
+    global db, server
     token = os.environ.get("BOT_TOKEN")
     if not token or not admin_ids:
         raise SystemExit("Set BOT_TOKEN and ADMIN_IDS before starting.")

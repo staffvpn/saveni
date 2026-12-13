@@ -1,0 +1,130 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import media
+
+
+class MusicTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.enterContext(patch.multiple(media, SEARCH_CACHE={}, SONG_DURATIONS={}))
+
+    async def tone(self, length=5):
+        path = self.directory / f"tone-{length}.mp3"
+        await media.run("ffmpeg", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i",
+                        f"sine=frequency=440:duration={length}", "-b:a", "320k", str(path))
+        return path
+
+    async def test_multiple_windows_and_fallback(self):
+        path = await self.tone(40)
+        song = media.RecognizedTrack("Song", "Singer")
+        with patch.object(media, "identify_with_audd", side_effect=TimeoutError) as audd, \
+                patch.object(media, "identify_with_shazam", side_effect=[None, None, song]) as shazam, \
+                patch.object(media, "extract_audio", wraps=media.extract_audio) as extract:
+            self.assertEqual(await media.identify(path, "fake", self.directory), song)
+            audd.assert_awaited_once()
+            self.assertEqual(shazam.await_count, 3)
+            offsets = [call.kwargs["start"] for call in extract.await_args_list]
+            self.assertEqual([round(x) for x in offsets], [0, 14, 28])
+
+    async def test_short_audio_no_duplicate_recognition(self):
+        path = await self.tone()
+        with patch.object(media, "identify_with_shazam", return_value=None) as shazam:
+            self.assertIsNone(await media.identify(path, None, self.directory))
+            shazam.assert_awaited_once()
+
+    async def test_tagged_instagram_music_when_video_unavailable(self):
+        items = [(3, "image", {"audio_title": "Song", "audio_artist": ["Artist"]})]
+        with patch.object(media, "fetch", return_value=([], "")), \
+                patch.object(media, "gallery_info", return_value=(items, "")):
+            song = await media.identify_post("url", "instagram", None, self.directory)
+            self.assertEqual(song.name, "Artist — Song")
+        for title in ("Original Audio", "Оригинальная аудиодорожка", ""):
+            self.assertIsNone(media.instagram_track([(3, "image", {"audio_title": title, "audio_artist": "Author"})]))
+
+    async def test_mixed_alphabets_and_versions(self):
+        entries = [{"title": "Kosandra", "artist": "Miyagi", "url": "https://soundcloud.com/miyagi/kosandra"}]
+        self.assertEqual(len(media.match_songs("soundcloud", entries, {"мияги", "kosandra"})), 1)
+        self.assertTrue(media.same_song("Womxn", "Låpsley", "Lapsley - Womxn (Official Audio)", "Label"))
+        self.assertTrue(media.same_song("Kosandra", "Мияги", "Kosandra", "Miyagi & Andy Panda"))
+        self.assertFalse(media.same_song("Home", "Singer", "Coming Home", "Singer"))
+        self.assertFalse(media.same_song("Home", "First Artist", "Home", "Second Artist"))
+        self.assertFalse(media.same_song("Home", "Singer", "Home (Cover)", "Singer"))
+        self.assertFalse(media.same_song("Home (Remix)", "Singer", "Home", "Singer"))
+        self.assertFalse(media.match_songs("soundcloud", [dict(entries[0], duration=30)], {"kosandra"}))
+
+    async def test_transliterated_query_when_only_covers(self):
+        original = ("link1", "lmusic", "Kosandra", "Miyagi")
+        cover = ("link2", "soundcloud", "Мияги - Kosandra (кавер)", "Singer")
+        with patch.object(media, "search_songs", side_effect=[[cover], [original]]) as search:
+            ranked = await media.best_matches("Мияги Kosandra")
+            self.assertEqual(ranked[0], original)
+            self.assertEqual(search.await_args.args[0], "miyagi kosandra")
+
+    async def test_catalog_failure_isolated_and_cached(self):
+        async def lookup(source, _):
+            if source == "youtube":
+                raise KeyError("bad response")
+            return [{"title": "Song", "artist": "Artist", "url": "https://soundcloud.com/artist/song"}]
+
+        with patch.object(media, "lookup_songs", side_effect=lookup) as calls, \
+                patch.object(media, "active_search_sources", return_value=["youtube", "soundcloud"]), \
+                patch.object(media, "search_music_web", return_value=[]):
+            self.assertEqual(await media.search_songs("Artist Song"), await media.search_songs(" artist SONG "))
+            self.assertEqual(calls.await_count, 2)
+
+    async def test_recognition_exhausts_valid_copies_only(self):
+        valid = await self.tone()
+        invalid = self.directory / "bad.mp3"
+        invalid.write_bytes(b"not audio")
+        candidates = [
+            ("cover", "youtube", "Song (Cover)", "Singer"),
+            ("bad", "lmusic", "Song", "Singer"),
+            ("timeout", "youtube", "Singer - Song (Official Music Video)", "Label"),
+            ("ok", "soundcloud", "Singer - Song", "Record Label"),
+        ]
+        with patch.object(media, "best_matches", return_value=candidates), \
+                patch.object(media, "fetch", side_effect=[([invalid], ""), TimeoutError, ([valid], "")]) as calls:
+            track = media.RecognizedTrack("Song", "Singer")
+            self.assertEqual(await media.fetch_recognized_track(track, self.directory), (valid, "ok"))
+            self.assertEqual([call.args[0] for call in calls.await_args_list], ["bad", "timeout", "ok"])
+
+    async def test_short_copy_is_not_used_when_duration_known(self):
+        selected = ("first", "lmusic", "Song", "Artist")
+        alternative = ("second", "soundcloud", "Song", "Artist")
+        media.SONG_DURATIONS["second"] = 15
+        short, full = await self.tone(8), await self.tone(15)
+        with patch.object(media, "fetch", side_effect=[([short], ""), ([full], "")]):
+            self.assertEqual(await media.fetch_song(selected, self.directory, [alternative]), (full, "second"))
+
+    async def test_reject_thirty_second_preview(self):
+        preview = await self.tone(30)
+        with self.assertRaises(media.MediaError):
+            await media.checked_mp3([preview])
+
+    async def test_fit_player_preserves_duration(self):
+        track = await self.tone(10)
+        self.assertEqual(await media.fit_playlist(track, 500000), track)
+        smaller = await media.fit_playlist(track, 200000)
+        self.assertLess(smaller.stat().st_size, 200000)
+        self.assertAlmostEqual((await media.audio_info(smaller))[1], 10, delta=0.1)
+        self.assertIsNone(await media.fit_playlist(track, 1000))
+
+    async def test_fallback_for_unavailable_direct_link(self):
+        song = await self.tone()
+        with patch.object(media, "fetch", side_effect=[media.MediaError(), ([song], "")]), \
+                patch.object(media, "ytdlp_metadata", return_value={"track": "Song", "artist": "Singer"}), \
+                patch.object(media, "best_matches", return_value=[("url", "lmusic", "Song", "Singer")]):
+            path = await media.fetch_music_link("link", "soundcloud", self.directory)
+            self.assertEqual(path, song)
+
+    async def test_no_copy_does_not_return_a_different_artist(self):
+        with patch.object(media, "best_matches", return_value=[("url", "lmusic", "Song", "Other")]), \
+                patch.object(media, "fetch") as fetch:
+            with self.assertRaises(media.MediaError):
+                await media.fetch_recognized_track(media.RecognizedTrack("Song", "Singer"), self.directory)
+            fetch.assert_not_called()

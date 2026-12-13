@@ -1,0 +1,163 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from urllib.parse import urlencode
+
+import aiohttp
+from aiogram.types import Audio
+
+import bot
+import media
+import webapp
+
+
+def init_data(user_id):
+    fields = {"user": json.dumps({"id": user_id}), "auth_date": str(int(time.time()))}
+    check = "\n".join(f"{key}={value}" for key, value in sorted(fields.items()))
+    secret = hmac.digest(b"WebAppData", b"test-token", hashlib.sha256)
+    fields["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    return urlencode(fields)
+
+
+class PlaylistTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.execute("CREATE TABLE channels (id INTEGER PRIMARY KEY, title TEXT, url TEXT)")
+        self.db.execute("CREATE TABLE audio_cache (url TEXT PRIMARY KEY, file_id TEXT NOT NULL)")
+        bot.init_statistics(self.db)
+        webapp.init_playlists(self.db)
+        self.audio = Audio(file_unique_id="unique", file_id="file", duration=123, file_name="track.mp3",
+                           title="Womxn", performer="Låpsley", mime_type="audio/mpeg")
+        self.telegram = AsyncMock()
+        self.telegram.send_audio.return_value = SimpleNamespace(audio=self.audio, message_id=33)
+        self.server = webapp.PlaylistServer(self.telegram, "test-token", self.db, self.directory)
+        self.enterContext(patch.multiple(bot, db=self.db, server=self.server, offers={}, audd_token=None,
+                                         webapp_url="https://player.example/", admin_ids=set()))
+        self.message = SimpleNamespace(
+            bot=self.telegram, chat=SimpleNamespace(id=77, type="private"), from_user=SimpleNamespace(id=77),
+            text="https://www.instagram.com/reels/CDUMkliABpa/?igsh=test", reply=AsyncMock(), reply_audio=AsyncMock()
+        )
+        self.message.reply.return_value = self.message
+        self.message.edit_text = AsyncMock()
+        self.track = media.RecognizedTrack("Womxn", "Låpsley", "https://www.shazam.com/track/506368946/womxn")
+        self.file = self.directory / "track.mp3"
+        self.file.write_bytes(b"ID3" + b"payload" * 100)
+        self.session = await self.enterAsyncContext(aiohttp.ClientSession())
+        await self.server.start(0)
+        self.addAsyncCleanup(self.server.stop)
+        self.url = f"http://127.0.0.1:{self.server.runner.addresses[0][1]}/"
+
+    async def playlist(self, user_id=77):
+        async with self.session.get(self.url + "api/playlist", headers={"X-Init-Data": init_data(user_id)}) as response:
+            self.assertEqual(response.status, 200)
+            return (await response.json())["tracks"]
+
+    async def press(self, label, response):
+        buttons = response.kwargs["reply_markup"].inline_keyboard
+        button = next(b for row in buttons for b in row if b.text == label)
+        query = SimpleNamespace(data=button.callback_data, message=self.message, from_user=self.message.from_user,
+                                answer=AsyncMock())
+        await bot.choose(query, self.telegram)
+        query.answer.assert_awaited()
+
+    async def test_reel_to_playlist_and_download(self):
+        with patch.object(bot, "inspect_gallery", return_value=("Reel", {"recognize", "video"})), \
+                patch.object(bot, "identify_post", return_value=self.track) as identify, \
+                patch.object(bot, "fetch_recognized_track", return_value=(self.file, "url")) as fetch, \
+                patch.object(bot, "audio_cover", return_value=None):
+            await bot.incoming(self.message, self.telegram)
+            offer = self.message.reply.await_args
+            await self.press("Что за трек?", offer)
+            self.assertIn("Добавлено", self.message.edit_text.await_args.args[0])
+            buttons = self.message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard[0]
+            self.assertEqual(buttons[1].web_app.url, "https://player.example/?track=1")
+            self.assertEqual(identify.await_args.args[0], "https://www.instagram.com/reel/CDUMkliABpa/")
+            await self.press("Что за трек?", offer)
+            self.assertIn("уже в плейлисте", self.message.edit_text.await_args.args[0])
+            await self.press("Скачать MP3", self.message.edit_text.await_args)
+            fetch.assert_awaited_once()
+            self.telegram.send_audio.assert_awaited_once()
+            self.message.reply_audio.assert_awaited_once()
+            self.assertEqual(self.message.reply_audio.await_args.args[0], "file")
+        tracks = await self.playlist()
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0]["title"], "Womxn")
+        self.assertEqual(await self.playlist(88), [])
+        src = self.url + tracks[0]["src"]
+        async with self.session.get(src, headers={"Range": "bytes=10-25"}) as response:
+            self.assertEqual(response.status, 206)
+            self.assertEqual(await response.read(), self.file.read_bytes()[10:26])
+        async with self.session.get(src + "&download=1") as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("attachment", response.headers["Content-Disposition"])
+            self.assertEqual(await response.read(), self.file.read_bytes())
+        self.telegram.get_file.assert_not_awaited()
+        async with self.session.get(src.replace("u=77", "u=88")) as response:
+            self.assertEqual(response.status, 403)
+        async with self.session.get(self.url + "api/playlist") as response:
+            self.assertEqual(response.status, 401)
+
+    async def test_recognized_but_unavailable(self):
+        with patch.object(bot, "fetch_recognized_track", side_effect=media.MediaError("Нет полной записи")):
+            saved = await bot.send_track_result(self.message, 77, self.track, self.directory, auto_save=True)
+        self.assertFalse(saved)
+        status = self.message.edit_text.await_args
+        self.assertIn(self.track.name, status.args[0])
+        self.assertIn("В плейлист", [b.text for row in status.kwargs["reply_markup"].inline_keyboard for b in row])
+        self.assertEqual(await self.playlist(), [])
+
+    async def test_manual_recognition_does_not_auto_save(self):
+        await bot.send_track_result(self.message, 77, self.track, self.directory)
+        self.assertEqual(await self.playlist(), [])
+        self.telegram.send_audio.assert_not_awaited()
+
+    async def test_repeated_search_works_during_catalog_outage(self):
+        webapp.save_track(self.db, self.audio)
+        bot.remember_audio(self.audio.file_id, "query:låpsley womxn")
+        with patch.object(bot, "best_matches", side_effect=media.MediaError("offline")):
+            await bot.search_and_send(self.message, 77, "Låpsley    Womxn", self.directory)
+        self.assertEqual(self.message.reply_audio.await_args.args[0], "file")
+
+    async def test_search_and_playlist_button(self):
+        self.message.reply_audio.return_value = SimpleNamespace(audio=self.audio, edit_reply_markup=AsyncMock())
+        with patch.object(bot, "best_matches", return_value=[("url", "lmusic", "Womxn", "Låpsley")]), \
+                patch.object(bot, "fetch_song", return_value=(self.file, "url")), \
+                patch.object(bot, "audio_cover", return_value=None):
+            await bot.search_and_send(self.message, 77, "Låpsley Womxn", self.directory)
+        self.assertEqual(await self.playlist(), [])
+        query = SimpleNamespace(data="pl", message=self.message.reply_audio.return_value,
+                                from_user=self.message.from_user, answer=AsyncMock())
+        await bot.add_track(query, self.telegram)
+        self.assertEqual((await self.playlist())[0]["title"], "Womxn")
+
+    async def test_retry_partial_download_and_share_lock(self):
+        self.telegram.get_file.return_value = SimpleNamespace(file_path="path", file_size=4)
+        pieces = iter([b"a", b"abcd"])
+
+        async def download(path, destination, timeout):
+            destination.write_bytes(next(pieces))
+
+        self.telegram.download_file.side_effect = download
+        paths = await asyncio.gather(*(self.server.cached("a", "abc") for _ in range(3)))
+        self.assertEqual(self.telegram.download_file.await_count, 2)
+        self.assertTrue(all(path.read_bytes() == b"abcd" for path in paths))
+        self.assertFalse(list(self.server.cache.glob("*.part")))
+
+    async def test_repeated_failures_do_not_poison_cache(self):
+        self.telegram.get_file.side_effect = TimeoutError
+        with self.assertRaises(webapp.web.HTTPBadGateway):
+            await self.server.cached("a", "abc")
+        self.assertEqual(list(self.server.cache.iterdir()), [])
+        self.assertEqual(len(self.server.locks), 0)

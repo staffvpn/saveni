@@ -12,13 +12,15 @@ import hmac
 import json
 import logging
 import os
+import shutil
 import time
+import weakref
 from pathlib import Path
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote
 
 import aiohttp
 from aiohttp import web
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 
 PAGE = Path(__file__).with_name("webapp") / "index.html"
 CACHE_LIMIT = 3 * 1024 * 1024 * 1024
@@ -133,7 +135,7 @@ def verify_init_data(init_data, token, max_age=7 * 86400):
     """Return the Telegram user id if initData is signed by this bot."""
     pairs = dict(parse_qsl(init_data or "", keep_blank_values=True))
     received = pairs.pop("hash", "")
-    if not received:
+    if not received or not received.isascii():
         return None
     check = "\n".join(f"{key}={value}" for key, value in sorted(pairs.items()))
     secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
@@ -156,7 +158,7 @@ class PlaylistServer:
         self.cache = Path(data_dir) / "audio-cache"
         self.cache.mkdir(parents=True, exist_ok=True)
         self.key = hmac.new(b"saveni-audio", token.encode(), hashlib.sha256).digest()
-        self.locks = {}
+        self.locks = weakref.WeakValueDictionary()
         self.runner = None
 
     def sign(self, user_id, track_id, expires):
@@ -179,13 +181,14 @@ class PlaylistServer:
                       "SELECT id, title FROM albums WHERE user_id = ? ORDER BY id", (user_id,))}
         rows = self.db.execute(f"""
             WITH collections AS ({USER_COLLECTIONS})
-            SELECT album_id, tracks.id, tracks.title, tracks.performer, tracks.duration, tracks.thumb_file_id
+            SELECT album_id, tracks.id, tracks.title, tracks.performer, tracks.duration, tracks.thumb_file_id,
+                   tracks.audio_suffix
             FROM collections JOIN tracks ON tracks.id = collections.track_id
             ORDER BY album_id, collections.added_at, tracks.id
         """, (user_id, user_id))
         expires = int(time.time()) + LINK_LIFETIME
         main_tracks, album_tracks = {}, {}
-        for album_id, track_id, title, performer, duration, thumb in rows:
+        for album_id, track_id, title, performer, duration, thumb, suffix in rows:
             if album_id:
                 albums[album_id]["track_ids"].append(track_id)
                 if track_id in main_tracks or track_id in album_tracks:
@@ -195,6 +198,7 @@ class PlaylistServer:
             target[track_id] = {
                 "id": track_id, "title": title, "performer": performer, "duration": duration,
                 "src": f"audio/{query}", "cover": f"cover/{query}" if thumb else None,
+                "extension": suffix,
             }
         return web.json_response({"tracks": list(main_tracks.values()),
                                   "albums": list(albums.values()), "album_tracks": list(album_tracks.values())})
@@ -270,7 +274,8 @@ class PlaylistServer:
             signature = request.query["s"]
         except (KeyError, ValueError):
             raise web.HTTPForbidden() from None
-        if expires < time.time() or not hmac.compare_digest(signature, self.sign(user_id, track_id, expires)):
+        if (expires < time.time() or not signature.isascii()
+                or not hmac.compare_digest(signature, self.sign(user_id, track_id, expires))):
             raise web.HTTPForbidden()
         return track_id
 
@@ -287,48 +292,70 @@ class PlaylistServer:
 
     async def audio(self, request):
         track_id = self.check_link(request)
-        row = self.db.execute("SELECT file_id, file_unique_id, audio_suffix FROM tracks WHERE id = ?",
+        row = self.db.execute("SELECT file_id, file_unique_id, audio_suffix, title, performer FROM tracks WHERE id = ?",
                               (track_id,)).fetchone()
         if not row:
             raise web.HTTPNotFound()
-        path = await self.cached(*row)
-        return web.FileResponse(path, headers={
+        path = await self.cached(*row[:3])
+        headers = {
             "Content-Type": AUDIO_TYPES[row[2]], "Cache-Control": "private, max-age=86400",
             "X-Content-Type-Options": "nosniff",
-        })
+        }
+        if request.query.get("download") == "1":
+            name = " — ".join(filter(None, (row[4], row[3])))[:100].replace("/", "_").replace("\\", "_")
+            filename = quote(name + row[2], safe="")
+            headers["Content-Disposition"] = (
+                f"""attachment; filename="track-{track_id}{row[2]}"; filename*=UTF-8''{filename}"""
+            )
+            headers["Access-Control-Allow-Origin"] = "https://web.telegram.org"
+        return web.FileResponse(path, headers=headers)
+
+    async def cache_upload(self, audio, source):
+        """Seed the same bounded cache used for streaming before deleting a temporary upload."""
+        path = self.cache / f"{audio.file_unique_id}{playlist_audio_suffix(audio) or '.mp3'}"
+        lock = self.locks.setdefault(path.name, asyncio.Lock())
+        async with lock:
+            if path.exists() and path.stat().st_size == source.stat().st_size:
+                os.utime(path)
+                return
+            partial = path.with_suffix(path.suffix + ".part")
+            try:
+                await asyncio.to_thread(shutil.copyfile, source, partial)
+                partial.replace(path)
+            finally:
+                partial.unlink(missing_ok=True)
+            self.trim()
 
     async def cached(self, file_id, unique_id, suffix=".mp3"):
         path = self.cache / f"{unique_id}{suffix}"
-        if path.exists():
-            os.utime(path)
-            return path
         lock = self.locks.setdefault(path.name, asyncio.Lock())
         async with lock:
-            if path.exists():
+            if path.exists() and path.stat().st_size:
+                os.utime(path)
                 return path
-            try:
-                file = await self.bot.get_file(file_id)
-            except TelegramAPIError:
-                raise web.HTTPRequestEntityTooLarge(
-                    max_size=TELEGRAM_DOWNLOAD_LIMIT, actual_size=0,
-                    text="Telegram не отдаёт этот файл боту.") from None
-            url = f"https://api.telegram.org/file/bot{self.token}/{file.file_path}"
             partial = path.with_suffix(path.suffix + ".part")
-            try:
-                async with aiohttp.ClientSession(trust_env=True,
-                                                 timeout=aiohttp.ClientTimeout(total=120)) as session:
-                    async with session.get(url) as response:
-                        response.raise_for_status()
-                        with partial.open("wb") as handle:
-                            async for chunk in response.content.iter_chunked(256 * 1024):
-                                handle.write(chunk)
-            except (aiohttp.ClientError, TimeoutError):
-                partial.unlink(missing_ok=True)
-                raise web.HTTPBadGateway(text="Не удалось получить трек из Telegram.") from None
-            partial.replace(path)
-        self.locks.pop(path.name, None)
-        self.trim()
-        return path
+            for attempt in range(2):
+                try:
+                    file = await self.bot.get_file(file_id)
+                    if not file.file_path or (file.file_size or 0) > TELEGRAM_DOWNLOAD_LIMIT:
+                        raise web.HTTPRequestEntityTooLarge(
+                            max_size=TELEGRAM_DOWNLOAD_LIMIT, actual_size=file.file_size or 0,
+                            text="Файл недоступен для плеера.")
+                    await self.bot.download_file(file.file_path, destination=partial, timeout=90)
+                    size = partial.stat().st_size
+                    if not size or (file.file_size and size != file.file_size):
+                        raise aiohttp.ClientPayloadError("Incomplete Telegram file")
+                    partial.replace(path)
+                    self.trim()
+                    return path
+                except (TelegramBadRequest, TelegramRetryAfter):
+                    break
+                except (TelegramAPIError, aiohttp.ClientError, TimeoutError):
+                    if not attempt:
+                        await asyncio.sleep(0.4)
+                finally:
+                    partial.unlink(missing_ok=True)
+            raise web.HTTPBadGateway(text="Не удалось получить трек из Telegram.") from None
 
     def trim(self):
         files = sorted((item for item in self.cache.iterdir() if item.suffix in AUDIO_TYPES or item.suffix == ".jpg"),

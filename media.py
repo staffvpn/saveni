@@ -1,11 +1,13 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass
 from html import unescape
 from pathlib import Path
@@ -14,6 +16,7 @@ from urllib.request import getproxies, proxy_bypass
 
 import aiohttp
 from shazamio import Shazam
+from shazamio.exceptions import BadContentType, BadResponseStatus, FailedDecodeJson
 from yandex_music import ClientAsync
 from yandex_music.exceptions import InvalidBitrateError, UnauthorizedError, YandexMusicError
 from yandex_music.utils.request_async import Request
@@ -39,6 +42,7 @@ SOURCES = {
 }
 TELEGRAM_POST = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})/(\d+)/?")
 VIDEOS = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
+AUDIO = {".mp3", ".m4a", ".aac", ".ogg", ".opus"}
 GALLERIES = {"instagram", "pinterest", "tiktok", "x", "reddit"}
 MUSIC = {"soundcloud", "spotify", "yandex", "vk_music", "archive", "lmusic", "bandcamp", "audius", "jamendo"}
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
@@ -171,8 +175,9 @@ async def inspect_gallery(url):
         for _, link, metadata in items
     ]
     photos = sum(ext in PICTURES for ext in extensions)
-    videos = sum(ext in {".mp4", ".mkv", ".webm", ".mov", ".m4v"} for ext in extensions)
-    audio = any(ext in {".mp3", ".m4a", ".aac", ".opus", ".ogg"} for ext in extensions)
+    videos = sum(ext in VIDEOS for ext in extensions)
+    audio = any(ext in AUDIO for ext in extensions)
+    tagged = instagram_track(items) if source_for(url) == "instagram" else None
     if photos or videos or audio:
         details = items[0][2]
         audio = audio or bool(videos)
@@ -194,8 +199,8 @@ async def inspect_gallery(url):
                 or (has_video and fmt.get("vcodec") != "none" and fmt.get("acodec") is None)
             ) for fmt in formats)
         description = description or details.get("description") or ""
-    if not (photos or videos or audio or description):
-        raise MediaError("Не удалось получить вложения публикации. Проверьте, что ссылка открывается без входа.")
+    if not (photos or videos or audio or description or tagged):
+        raise MediaError("Не получилось открыть публикацию. Пришлите видео или фрагмент звука до 20 МБ — попробую узнать песню.")
     author = next((str(value) for value in (details.get("username"), details.get("owner"),
                                           details.get("channel"), details.get("uploader"))
                    if isinstance(value, str) and value.strip()), "")
@@ -217,7 +222,7 @@ async def inspect_gallery(url):
         summary = f"{author} · {summary}"
     available = {action for action, present in (
         ("video", videos), ("photos", photos), ("text", description),
-        ("audio", audio), ("recognize", audio),
+        ("audio", audio), ("recognize", audio or tagged or (videos and source_for(url) == "instagram")),
     ) if present}
     if photos + videos + bool(audio) + bool(description) > 1:
         available.add("all")
@@ -309,7 +314,7 @@ async def fetch_telegram(url, directory, action):
     files = await download_urls(wanted, directory)
     clips = [path for path in files if path.suffix == ".mp4"]
     if action == "recognize":
-        return clips[:1], ""
+        return clips[:3], ""
     if action == "audio":
         audio = []
         for index, path in enumerate(clips):
@@ -396,7 +401,7 @@ def is_youtube(url):
 
 
 def ready_files(directory):
-    extensions = PICTURES | {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3"}
+    extensions = PICTURES | VIDEOS | AUDIO
     return sorted(path for path in directory.rglob("*")
                   if path.is_file() and path.suffix.lower() in extensions
                   and 0 < path.stat().st_size <= MAX_UPLOAD)[:MAX_ITEMS]
@@ -415,11 +420,48 @@ async def audio_cover(path):
     return target if target.exists() and 0 < target.stat().st_size <= 200 * 1024 else None
 
 
-async def extract_audio(path, target, seconds=None):
+async def extract_audio(path, target, seconds=None, *, start=0):
+    seek = ["-ss", str(start)] if start else []
     limit = ["-t", str(seconds)] if seconds else []
-    await run("ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(path),
+    await run("ffmpeg", "-nostdin", "-loglevel", "error", "-y", *seek, "-i", str(path),
               *limit, "-vn", "-codec:a", "libmp3lame", str(target), timeout=70)
     return target
+
+
+async def audio_info(path):
+    """Read the actual audio stream, including in containers with a video or cover."""
+    raw = await run("ffprobe", "-v", "error", "-select_streams", "a:0",
+                    "-show_entries", "stream=codec_name,duration:format=duration",
+                    "-of", "json", str(path), timeout=10, allow_failure=True)
+    try:
+        info = json.loads(raw)
+        stream = info["streams"][0]
+        raw_duration = stream.get("duration")
+        duration = float(info["format"]["duration"] if raw_duration in (None, "N/A") else raw_duration)
+        if math.isfinite(duration) and duration > 0:
+            return stream["codec_name"], duration
+    except (ValueError, KeyError, IndexError, TypeError):
+        pass
+    raise MediaError("Не удалось прочитать звуковую дорожку.")
+
+
+async def fit_playlist(path, size_limit):
+    """Keep the original when possible. Make a smaller full-length MP3 otherwise."""
+    if path.stat().st_size <= size_limit:
+        return path
+    _, duration = await audio_info(path)
+    budget = size_limit * 0.96 * 8 / (duration * 1000)
+    bitrate = next((rate for rate in (256, 224, 192, 160, 128, 112, 96, 80, 64) if rate <= budget), None)
+    if not bitrate:
+        return None
+    output = path.with_name(path.stem + ".player.mp3")
+    await run("ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(path),
+              "-map", "0:a:0", "-map_metadata", "0", "-c:a", "libmp3lame", "-b:a", f"{bitrate}k",
+              str(output), timeout=90)
+    _, actual = await audio_info(output)
+    if output.stat().st_size <= size_limit and abs(actual - duration) < 2:
+        return output
+    return None
 
 
 async def download_yandex(url, directory, token):
@@ -497,27 +539,40 @@ async def fetch(url, source, directory, action):
             if not description:
                 raise MediaError("У этой публикации не удалось получить текст.")
             return [], description
-        await run(sys.executable, "-m", "gallery_dl", "--ignore-config", "-D",
+        extra = ["-o", "extractor.instagram.audio=merged"] if source == "instagram" and action in {"audio", "recognize"} else []
+        await run(sys.executable, "-m", "gallery_dl", "--ignore-config", *extra, "-D",
                   str(directory), "--range", f"1-{MAX_ITEMS}", "--", url,
                   timeout=180, allow_failure=True)
         files = ready_files(directory)
-        if not any(path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"} for path in files) and (
+        usable = VIDEOS | AUDIO if action in {"audio", "recognize"} else VIDEOS
+        if not any(path.suffix.lower() in usable for path in files) and (
             action in {"audio", "video", "recognize"} or not files
             or any(Path(urlsplit(item[1]).path).suffix.lower() in {".mp4", ".webm", ".mov"} for item in items)
         ):
             await download_ytdlp(url, directory)
             files = ready_files(directory)
         photos = [path for path in files if path.suffix.lower() in PICTURES]
-        videos = [path for path in files if path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}]
+        videos = [path for path in files if path.suffix.lower() in VIDEOS]
         if action == "photos":
             return photos, ""
         if action == "video":
             return videos, ""
         if action == "media":
             return [path for path in files if path in photos or path in videos], description
-        audio =[path for path in files if path.suffix.lower() in {".mp3", ".m4a"}]
+        audio = [path for path in files if path.suffix.lower() in AUDIO]
         if action == "recognize":
-            return (audio or videos)[:1], ""
+            return (audio + videos)[:3], ""
+        if action == "audio":
+            converted = []
+            for index, path in enumerate(audio):
+                try:
+                    converted.append(path if path.suffix.lower() == ".mp3" else
+                                     await extract_audio(path, directory / f"sound-{index}.mp3"))
+                except MediaError:
+                    continue
+            if converted:
+                return converted, ""
+            audio = []
         if action in {"audio", "all"}:
             for index, path in enumerate(videos):
                 try:
@@ -684,6 +739,7 @@ async def published_music_title(url, source):
 
 
 SEARCH_CACHE = {}
+SONG_DURATIONS = {}
 SEARCH_SOURCES = {
     "yandex": "Яндекс Музыка", "vk_music": "VK Музыка",
     "youtube": "YouTube", "soundcloud": "SoundCloud", "archive": "Internet Archive",
@@ -871,6 +927,7 @@ async def search_vk(query):
         key = f"_{item['access_key']}" if item.get("access_key") else ""
         entries.append({
             "title": item.get("title") or "", "artist": item.get("artist") or "",
+            "duration": item.get("duration"),
             "webpage_url": f"https://vk.com/audio{item.get('owner_id')}_{item.get('id')}{key}",
         })
     return entries
@@ -886,6 +943,7 @@ async def search_yandex(query):
             continue
         entries.append({
             "title": track.title or "",
+            "duration": (track.duration_ms or 0) / 1000,
             "artist": ", ".join(artist.name for artist in (track.artists or []) if artist.name),
             "webpage_url": f"https://music.yandex.ru/album/{track.albums[0].id}/track/{track.id}",
         })
@@ -950,11 +1008,15 @@ async def lookup_songs(source, query):
 def match_songs(source, entries, terms):
     if not isinstance(entries, list):
         return []
+    terms = search_words(" ".join(terms))
     minimum_overlap = len(terms) - (len(terms) > 4)
-    versions = {"instrumental", "remix", "cover", "караоке", "инструментал"}
     matches = {}
     for position, entry in enumerate(entries):
         if not isinstance(entry, dict) or entry.get("has_drm") is True:
+            continue
+        if entry.get("is_preview") or entry.get("availability") in ("private", "premium_only"):
+            continue
+        if source == "soundcloud" and entry.get("duration") in (30, "30"):
             continue
         title = entry.get("title")
         if not isinstance(title, str) or not title.strip():
@@ -969,11 +1031,16 @@ def match_songs(source, entries, terms):
         found = find_link(track) if isinstance(track, str) and track.startswith("https://") else None
         if not found or found[1] != source and source_for(track) != source:
             continue
-        words = set(re.findall(r"[^\W_]+", f"{title} {artist}".casefold()))
+        words = search_words(f"{title} {artist}")
         overlap = len(terms & words)
         if overlap < minimum_overlap or ("type beat" in title.casefold() and not {"type", "beat"} <= terms):
             continue
-        priority = (overlap, not bool((words & versions) - terms), -position)
+        duration = entry.get("duration")
+        if isinstance(duration, (int, float)) and 0 < duration < 86400:
+            if len(SONG_DURATIONS) >= 8192:
+                SONG_DURATIONS.pop(next(iter(SONG_DURATIONS)))
+            SONG_DURATIONS[track] = duration
+        priority = (overlap, not bool((words & EDITIONS) - terms), -position)
         matches.setdefault(track, (priority, (track, source, title.strip(), artist.strip())))
     return [item for _, item in sorted(matches.values(), key=lambda value: value[0], reverse=True)]
 
@@ -986,7 +1053,7 @@ async def search_song_updates(query):
         yield cached[1]
         return
 
-    main_query = " ".join(re.sub(r"\s*\((?:feat\.?|ft\.?|featuring)\s+[^)]*\)", " ", query,
+    main_query = " ".join(re.sub(r"\s*[(\[](?:feat\.?|ft\.?|featuring)\s+[^)\]]*[)\]]", " ", query,
                                  flags=re.I).split()) or query
     terms = set(re.findall(r"[^\W_]+", main_query.casefold()))
     if not terms:
@@ -994,15 +1061,19 @@ async def search_song_updates(query):
 
     async def lookup(source):
         try:
-            entries = await lookup_songs(source, main_query)
-        except (aiohttp.ClientError, ValueError, TimeoutError, YandexMusicError):
+            async with asyncio.timeout(15):
+                entries = await lookup_songs(source, main_query)
+            return isinstance(entries, list), match_songs(source, entries, terms)
+        except (aiohttp.ClientError, ValueError, TimeoutError, YandexMusicError, MediaError,
+                TypeError, KeyError, AttributeError, OSError) as error:
+            logging.info("Catalog %s unavailable: %s", source, type(error).__name__)
             return False, []
-        return isinstance(entries, list), match_songs(source, entries, terms)
 
     async def lookup_web():
         try:
-            entries = await search_music_web(main_query)
-        except (aiohttp.ClientError, ValueError, TimeoutError):
+            async with asyncio.timeout(15):
+                entries = await search_music_web(main_query)
+        except (aiohttp.ClientError, ValueError, TimeoutError, MediaError, OSError):
             return False, []
         grouped = {}
         for source, entry in entries:
@@ -1048,18 +1119,19 @@ async def search_song_updates(query):
 VERSION_WORDS = {"remix", "cover", "live", "karaoke", "караоке", "instrumental", "инструментал",
                  "минус", "slowed", "sped", "speed", "nightcore", "8d", "reverb", "bass", "boosted",
                  "acoustic", "кавер", "ремикс", "edit", "mashup", "type", "beat", "лайв",
-                 "ringtone", "рингтон", "preview", "snippet", "teaser", "tutorial", "reaction", "8bit"}
+                 "ringtone", "рингтон", "preview", "snippet", "teaser", "tutorial", "reaction", "8bit",
+                 "bootleg", "pianoforte"}
 SOURCE_BONUS = {"yandex": 0.3, "vk_music": 0.25, "youtube": 0.1, "soundcloud": 0.0, "archive": -0.3}
 
 
 def match_score(query, title, artist, source):
     """Higher is closer to the requested recording: same words, no remix/cover tags."""
-    wanted = set(re.findall(r"[^\W_]+", query.casefold()))
-    words = set(re.findall(r"[^\W_]+", f"{title} {artist}".casefold()))
+    wanted = search_words(query)
+    words = search_words(f"{title} {artist}")
     if not wanted:
         return 0
     score = len(wanted & words) / len(wanted)
-    score -= 0.35 * len((words & VERSION_WORDS) - wanted)
+    score -= 0.55 * len((words & EDITIONS) - wanted)
     score -= 0.02 * max(0, len(words - wanted) - 3)
     lowered = title.casefold()
     if source == "youtube":
@@ -1074,7 +1146,21 @@ def match_score(query, title, artist, source):
 
 async def best_matches(query, limit=3):
     """The closest recordings for a title, best first."""
-    tracks = await search_songs(query)
+    latin = query.casefold().translate(TRANSLIT)
+    try:
+        tracks = await search_songs(query)
+    except MediaError:
+        if latin == query.casefold():
+            raise
+        return await best_matches(latin, limit)
+    if latin != query.casefold() and all(has_extra_edition(query, item) for item in tracks):
+        try:
+            more = await search_songs(latin)
+        except MediaError:
+            pass
+        else:
+            seen = {entry[0] for entry in tracks}
+            tracks = tracks + [entry for entry in more if entry[0] not in seen]
     ranked = sorted(tracks, key=lambda item: match_score(query, item[2], item[3], item[1]), reverse=True)
     return ranked[:limit]
 
@@ -1106,26 +1192,51 @@ TRANSLIT = str.maketrans({"а": "a", "б": "b", "в": "v", "г": "g", "д": "d",
                           "я": "ya"})
 
 
+def search_words(text):
+    normalized = unicodedata.normalize("NFKD", text.casefold().translate(TRANSLIT))
+    normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    return set(re.findall(r"[^\W_]+", normalized))
+
+
+EDITIONS = search_words(" ".join(VERSION_WORDS))
+NOISE = search_words(" ".join(NOISE_WORDS - {"и"}))
+
+
+def has_extra_edition(query, entry):
+    return bool((search_words(f"{entry[2]} {entry[3]}") & EDITIONS) - search_words(query))
+
+
 def song_words(text):
     """Words in one script, so Мияги and Miyagi compare equal."""
-    words = set(re.findall(r"[^\W_]+", text.casefold())) - NOISE_WORDS
-    return {word.translate(TRANSLIT) for word in words}
+    return search_words(re.sub(r"\bи\b", " ", text, flags=re.I)) - NOISE
 
 
 def same_song(title, artist, other_title, other_artist):
-    """Loose match: every word of the core title, an artist word, and no remix or cover tags."""
+    """Match the title, primary artist and edition, allowing channel names and guest credits."""
     core = re.split(r"\s*[(\[]|\s+(?:feat|ft|featuring)\.?\s", title, maxsplit=1, flags=re.I)[0]
-    wanted = song_words(core) or song_words(title)
-    found = song_words(f"{other_title} {other_artist}")
-    if not wanted or not wanted <= found:
+    wanted = song_words(core) or song_words(title) or search_words(title)
+    found = search_words(f"{other_title} {other_artist}")
+    if not wanted or not wanted <= search_words(other_title):
         return False
     if artist:
-        names = song_words(re.split(r",|&|\s+(?:feat|ft|x)\.?\s", artist, maxsplit=1, flags=re.I)[0])
-        if names and not names & found:
+        primary = primary_artist(artist)
+        names = song_words(primary) or search_words(primary)
+        if names and not names <= found:
             return False
-    versions = {word.translate(TRANSLIT) for word in VERSION_WORDS}
-    extra = (found & versions) - song_words(f"{title} {artist}")
-    return not extra
+        # "Home" and "Coming Home" by the same artist are different recordings.
+        other_core = re.split(r"\s*[(\[]|\s+(?:feat|ft|featuring)\.?\s", other_title, maxsplit=1, flags=re.I)[0]
+        parts = re.split(r"\s+[-–—]\s+", other_core, maxsplit=1)
+        if len(parts) == 2 and names <= search_words(parts[0]) and wanted <= search_words(parts[1]):
+            other_core = parts[1]
+        extra = song_words(other_core) - search_words(artist) - search_words(title)
+        if extra - {"original", "explicit", "clean", "visualizer", "vevo", "topic", "klip", "tekst"}:
+            return False
+    return (found & EDITIONS) == (search_words(f"{title} {artist}") & EDITIONS)
+
+
+def primary_artist(artist):
+    artist = re.sub(r"\s*(?:-\s*topic|vevo)$", "", artist, flags=re.I)
+    return re.split(r",|\s+&\s+|\s+(?:feat|ft|x)\.?\s", artist, maxsplit=1, flags=re.I)[0].strip()
 
 
 @dataclass(frozen=True)
@@ -1139,68 +1250,127 @@ class RecognizedTrack:
         return " — ".join(filter(None, (self.artist, self.title)))
 
 
+def recording_queries(title, artist):
+    plain = " ".join(filter(None, (artist, title)))
+    clean = re.split(r"\s+[(\[]?(?:feat(?:uring)?|ft)\.?\s", title, maxsplit=1, flags=re.I)[0]
+    simple = " ".join(filter(None, (primary_artist(artist), clean)))
+    return list(dict.fromkeys(q.casefold().strip() for q in (plain, simple, clean) if q.strip()))
+
+
 async def fetch_recognized_track(track, directory):
-    key = recording_key(track.title, track.artist)
-    candidates = await best_matches(f"{track.artist} {track.title}".strip(), limit=32)
-    exact = []
-    for url, source, title, artist in candidates:
-        candidate = recording_key(title, artist)
-        if candidate == key or recording_key(title, "") == key or not key[0] and candidate[1] == key[1]:
-            exact.append((url, source, track.title, track.artist))
-    if not exact:
-        raise MediaError("Не нашёл доступную копию распознанной записи.")
-    return await fetch_song(exact[0], directory, exact[1:])
+    """Keep the identified title/artist for matching even if the uploader is a label."""
+    return await resolve_recording(track.title, track.artist, directory)
 
 
 async def fetch_song(selected, directory, alternatives=()):
-    """Try another publication of the chosen recording when its source fails."""
+    """Try the selected publication first, then copies of the same recording."""
     url, source, title, artist = selected
-    key = recording_key(title, artist)
-    attempted = set()
+    if source == "youtube" and re.search(r"\s+[-–—]\s+", title):
+        artist, title = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
+    return await resolve_recording(title, artist, directory, [selected, *alternatives], selected_url=url)
 
-    async def attempt(link, provider):
-        attempted.add(link)
-        folder = directory / f"source-{len(attempted)}"
-        folder.mkdir()
+
+async def checked_mp3(files, expected=None, *, reference=None):
+    for path in files:
+        if path.suffix.lower() != ".mp3" or not 0 < path.stat().st_size <= MAX_UPLOAD:
+            continue
         try:
-            async with asyncio.timeout(90):
-                files, _ = await fetch(link, provider, folder, "audio")
-        except TimeoutError:
-            logging.warning("Song source timed out: %s %s", provider, link)
-            return None, "Источник слишком долго отвечает."
-        except MediaError as error:
-            logging.warning("Song source failed: %s %s: %s", provider, link, error)
-            return None, str(error)
-        path = next((file for file in files if file.suffix.lower() == ".mp3"), None)
-        if not path:
-            logging.warning("Song source gave no MP3: %s %s", provider, link)
-        return path, "Источник не выдал полный MP3."
+            codec, duration = await audio_info(path)
+        except MediaError:
+            continue
+        # Some catalogs return a 30-second preview under the URL for the full song.
+        if expected and duration < expected - max(4, expected * 0.08):
+            continue
+        # A different catalog can list a slightly longer edition of the same song.
+        if not expected and reference and duration < reference * 0.85:
+            continue
+        if codec == "mp3" and duration >= 1 and (expected or not 29.5 <= duration <= 30.5):
+            return path
+    raise MediaError("Источник выдал фрагмент или повреждённый файл.")
 
-    async def try_alternatives(candidates):
-        for link, provider, name, performer in candidates:
-            if len(attempted) >= 6:
-                break
-            if link in attempted or not same_song(title, artist, name, performer):
+
+async def resolve_recording(title, artist, directory, initial=(), *, selected_url=None):
+    attempted = set()
+    providers = set()
+    limit = 6
+    key = recording_key(title, artist)
+    reference = SONG_DURATIONS.get(selected_url)
+
+    async def try_candidates(candidates):
+        nonlocal reference
+        matches = []
+        for url, source, name, performer in candidates:
+            if url == selected_url:
+                matches.append((0, url, source))
+            elif same_song(title, artist, name, performer):
+                exact = key in (recording_key(name, performer), recording_key(name, ""))
+                matches.append((1 if exact else 2, url, source))
+                if exact and artist and source in {"soundcloud", "yandex", "vk_music"} and not reference:
+                    reference = SONG_DURATIONS.get(url)
+        # Prefer an exact match, then another catalog before retrying a failing provider.
+        while matches and len(attempted) < limit:
+            entry = min(matches, key=lambda m: (m[0] != 0, m[2] in providers, m[0]))
+            matches.remove(entry)
+            _, url, source = entry
+            if url in attempted:
                 continue
-            path, _ = await attempt(link, provider)
-            if path:
-                return path, link
+            attempted.add(url)
+            providers.add(source)
+            folder = directory / f"source-{len(attempted)}"
+            folder.mkdir()
+            try:
+                async with asyncio.timeout(35):
+                    files, _ = await fetch(url, source, folder, "audio")
+                    return await checked_mp3(files, SONG_DURATIONS.get(url), reference=reference), url
+            except (MediaError, TimeoutError, aiohttp.ClientError, YandexMusicError, ValueError) as error:
+                logging.warning("Song download failed (%s): %s", source, type(error).__name__)
         return None
 
-    path, error = await attempt(url, source)
-    if path:
-        return path, url
-    if key[1]:
-        if result := await try_alternatives(alternatives):
+    if result := await try_candidates(initial):
+        return result
+    for query in recording_queries(title, artist):
+        if len(attempted) >= limit:
+            break
+        try:
+            candidates = await best_matches(query, limit=32)
+        except MediaError:
+            continue
+        if result := await try_candidates(candidates):
             return result
-        if len(attempted) < 6:
-            try:
-                candidates = await best_matches(" ".join(filter(None, key)), 12)
-            except MediaError:
-                candidates = []
-            if result := await try_alternatives(candidates):
-                return result
-    raise MediaError(f"{SEARCH_SOURCES.get(source, source)}: {error} Доступную копию этой записи не нашёл.")
+    raise MediaError("Полную запись пока не удалось получить. Попробуйте другую ссылку или перешлите MP3.")
+
+
+async def fetch_music_link(url, source, directory):
+    """A failed public music link can still have usable catalog metadata."""
+    try:
+        async with asyncio.timeout(60):
+            files, _ = await fetch(url, source, directory, "audio")
+            return await checked_mp3(files)
+    except (MediaError, TimeoutError, aiohttp.ClientError):
+        pass
+    if source in {"yandex", "vk_music"}:
+        label = await published_music_title(url, source)
+    else:
+        async with asyncio.timeout(20):
+            item = await ytdlp_metadata(url, single_video=True)
+        title = item.get("track") or item.get("title")
+        artist = item.get("artist") or item.get("uploader") or ""
+        if title:
+            path, _ = await resolve_recording(title, artist, directory)
+            return path
+        label = None
+    if not label:
+        raise MediaError("Площадка не отдала файл и название. Напишите исполнителя и название песни.")
+    return await fetch_from_label(label, directory)
+
+
+async def fetch_from_label(label, directory):
+    candidates = await best_matches(label, limit=24)
+    matches = [entry for entry in candidates if not has_extra_edition(label, entry)]
+    if not matches:
+        raise MediaError("По этому названию доступны только другие версии.")
+    path, _ = await fetch_song(matches[0], directory, matches[1:])
+    return path
 
 
 def is_collection(url, source):
@@ -1261,30 +1431,19 @@ async def collection_track(item, source, directory):
     """Download one playlist entry as MP3; fall back to the closest match by title."""
     kind, value, label = item
     if kind == "url":
-        item_source = find_link(value)[1] if find_link(value) else source
+        found = find_link(value)
+        item_source = found[1] if found else source
         try:
-            files, _ = await fetch(value, item_source, directory, "audio")
-            mp3 = [path for path in files if path.suffix.lower() == ".mp3"]
-            if mp3:
-                return mp3[0]
-        except (MediaError, TimeoutError):
+            async with asyncio.timeout(45):
+                files, _ = await fetch(value, item_source, directory, "audio")
+                return await checked_mp3(files)
+        except (MediaError, TimeoutError, aiohttp.ClientError):
             pass
-    if not label:
-        return None
-    try:
-        candidates = await best_matches(label, 2)
-    except MediaError:
-        return None
-    for index, (link, link_source, _, _) in enumerate(candidates):
-        folder = directory / f"alt-{index}"
-        folder.mkdir(exist_ok=True)
+    if label:
         try:
-            files, _ = await fetch(link, link_source, folder, "audio")
-        except (MediaError, TimeoutError):
-            continue
-        mp3 = [path for path in files if path.suffix.lower() == ".mp3"]
-        if mp3:
-            return mp3[0]
+            return await fetch_from_label(label, directory)
+        except MediaError:
+            pass
     return None
 
 
@@ -1409,16 +1568,7 @@ async def spotify_tracks(url, directory):
             raise MediaError("Spotify сейчас не отдаёт данные трека.") from None
         if not title:
             raise MediaError("Spotify не выдал название трека.")
-        name = f"{artist} {title}".strip()
-        key = recording_key(title, artist)
-        candidates = await best_matches(name, 20)
-        matches = [entry for entry in candidates if same_song(title, artist, entry[2], entry[3])]
-        if not matches:
-            logging.warning("Spotify track without copies: %s — %s; candidates %s", artist, title,
-                            [(entry[1], entry[2], entry[3]) for entry in candidates[:6]])
-        if not matches:
-            raise MediaError(f"Нашёл в Spotify «{title}». Доступную для скачивания копию этой записи не нашёл.")
-        file, _ = await fetch_song(matches[0], directory, matches[1:])
+        file, _ = await resolve_recording(title, artist, directory)
         return [file]
 
     titles = await spotify_titles(url)
@@ -1434,32 +1584,104 @@ async def spotify_tracks(url, directory):
     return files
 
 
-async def identify(sample, token, directory):
-    clip = await extract_audio(sample, directory / "recognition.mp3", seconds=12)
-    if not token:
-        return await identify_with_shazam(clip)
+def instagram_track(items):
+    """Only trust structured music credits, never a caption or the reel's author."""
+    for _, _, info in items:
+        title, artist = info.get("audio_title"), info.get("audio_artist")
+        if isinstance(artist, list):
+            artist = ", ".join(dict.fromkeys(a for a in artist if isinstance(a, str)))
+        if not isinstance(title, str) or not isinstance(artist, str) or not artist.strip():
+            continue
+        title = title.strip()
+        if title and not re.match(r"original (?:audio|sound)|оригинальн(?:ая|ый) (?:аудиодорожка|звук)", title, re.I):
+            return RecognizedTrack(title, artist.strip())
+    return None
 
+
+async def identify_post(url, source, token, directory):
+    try:
+        async with asyncio.timeout(90):
+            samples, _ = await fetch(url, source, directory, "recognize")
+    except (MediaError, TimeoutError):
+        samples = []
+    error = None
+    for sample in samples[:3]:
+        try:
+            async with asyncio.timeout(65):
+                if track := await identify(sample, token, directory):
+                    return track
+        except (MediaError, TimeoutError) as exc:
+            error = exc
+    if source == "instagram":
+        try:
+            async with asyncio.timeout(15):
+                items, _ = await gallery_info(url)
+                if track := instagram_track(items):
+                    return track
+        except (MediaError, TimeoutError):
+            pass
+    if not samples:
+        raise MediaError("Не удалось получить звук по ссылке. Пришлите само видео или аудио до 20 МБ.")
+    if error:
+        raise MediaError("Не получилось проверить звук. Пришлите другой фрагмент с музыкой или повторите позже.") from error
+    return None
+
+
+async def identify(sample, token, directory):
+    """Stop at the first match. Skip near-identical windows on short clips."""
+    _, duration = await audio_info(sample)
+    last = max(0, duration - 12)
+    offsets = [0]
+    for offset in (last / 2, last):
+        if offset - offsets[-1] >= 5:
+            offsets.append(offset)
+    completed = False
+    for start in offsets:
+        clip = await extract_audio(sample, directory / "recognition.mp3", seconds=12, start=start)
+        if token:
+            try:
+                if track := await identify_with_audd(clip, token):
+                    return track
+                completed = True
+            except (MediaError, aiohttp.ClientError, TimeoutError, ValueError):
+                # No point spending the remaining time on an unavailable API.
+                token = None
+        try:
+            if track := await identify_with_shazam(clip):
+                return track
+            completed = True
+        except MediaError:
+            if not token:
+                break
+    if not completed:
+        raise MediaError("Сервис распознавания временно недоступен. Попробуйте позже.")
+    return None
+
+
+async def identify_with_audd(clip, token):
     form = aiohttp.FormData()
     form.add_field("api_token", token)
     form.add_field("file", clip.read_bytes(), filename="sample.mp3", content_type="audio/mpeg")
-    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=25)) as session:
+    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=10)) as session:
         async with session.post("https://api.audd.io/", data=form) as response:
+            response.raise_for_status()
             payload = await response.json(content_type=None)
-    if payload.get("status") != "success":
+    if not isinstance(payload, dict) or payload.get("status") != "success":
         raise MediaError("Сервис распознавания временно недоступен.")
     track = payload.get("result")
-    if not track or not track.get("title"):
+    if not isinstance(track, dict) or not track.get("title"):
         return None
     return RecognizedTrack(track["title"], track.get("artist") or "", track.get("song_link") or "")
+
 
 async def identify_with_shazam(clip):
     proxy = None if proxy_bypass("amp.shazam.com") else getproxies().get("https")
     try:
-        async with asyncio.timeout(25), Shazam() as client:
+        async with asyncio.timeout(15), Shazam() as client:
             result = await client.recognize(clip, proxy=proxy)
-    except (aiohttp.ClientError, TimeoutError) as error:
+    except (aiohttp.ClientError, TimeoutError, ValueError, BadResponseStatus, BadContentType, FailedDecodeJson) as error:
         raise MediaError("Сервис распознавания временно недоступен. Попробуйте позже.") from error
-    track = result.get("track")
-    if not track or not track.get("title"):
+    track = result.get("track") if isinstance(result, dict) else None
+    if not isinstance(track, dict) or not track.get("title"):
         return None
     return RecognizedTrack(track["title"], track.get("subtitle") or "", track.get("url") or "")

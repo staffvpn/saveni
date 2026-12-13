@@ -8,7 +8,10 @@ from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from urllib.request import urlopen, urlretrieve
 
-from media import MediaError, fetch, fetch_recognized_track, identify, published_music_title, search_songs
+from media import (
+    MediaError, audio_info, fetch, fetch_from_label, fetch_recognized_track, identify, identify_post,
+    published_music_title, search_songs,
+)
 
 
 async def check_file(source, action, url):
@@ -50,18 +53,29 @@ async def check_shazam():
         return f"{track.name}; full MP3 {duration:.1f}s"
 
 
+async def check_reel_song():
+    """Exercise the recognition button without touching the bot's DB or Telegram."""
+    with TemporaryDirectory() as work:
+        directory = Path(work)
+        track = await identify_post("https://www.instagram.com/reel/CDUMkliABpa/", "instagram", None, directory)
+        if not track or track.title.casefold() != "womxn":
+            raise MediaError("Контрольный Reel не распознан.")
+        path, _ = await fetch_recognized_track(track, directory)
+        codec, duration = await audio_info(path)
+        if codec != "mp3" or not 225 <= duration <= 245:
+            raise MediaError("Не получен полный MP3 из контрольного Reel.")
+        return f"{track.name}, {duration:.1f}s"
+
+
 async def check_yandex_fallback():
     url = "https://music.yandex.ru/album/20446342/track/97578203"
     title = await published_music_title(url, "yandex")
     if not title or "UNBREAKABLE" not in title:
         raise MediaError("не удалось определить название по ссылке")
-    tracks = await search_songs(title)
-    for candidate, source, _, _ in tracks[:3]:
-        try:
-            return f"{title}; {source}; " + await check_file(source, "audio", candidate)
-        except MediaError:
-            continue
-    return f"{title}; {len(tracks)} matching results, full MP3 unavailable"
+    with TemporaryDirectory() as work:
+        path = await fetch_from_label(title, Path(work))
+        _, duration = await audio_info(path)
+        return f"{title}; MP3 {duration:.1f}s"
 
 
 async def check_vk_api():
@@ -161,6 +175,7 @@ async def main():
             "https://api.soundcloud.com/tracks/soundcloud%3Atracks%3A2016755567")),
         ("Instagram Reels", check_file("instagram", "video",
             "https://www.instagram.com/reel/DgXnq0_g5bZ/")),
+        ("Instagram song", check_reel_song()),
         ("Spotify without keys", check_spotify()),
         ("Playlists", check_playlists()),
         ("Shazam", check_shazam()),

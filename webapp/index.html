@@ -461,7 +461,11 @@ function naturalOrder(start = 0) {
   else { order = all; pos = Math.min(start, Math.max(0, all.length - 1)); }
 }
 
-function load(p, autoplay = true) {
+let playbackVersion = 0, retried = false;
+const failedTracks = new Set();
+function load(p, autoplay = true, retry = false) {
+  playbackVersion++;
+  retried = retry;
   pos = p; started = true;
   $("card").classList.add("loading");
   audio.src = current().src;
@@ -477,6 +481,7 @@ function setQueueFromCollection() {
 }
 
 function startFrom(id) {
+  failedTracks.clear();
   setQueueFromCollection();
   const index = tracks.findIndex((track) => track.id === id);
   if (index >= 0) { naturalOrder(index); load(pos); }
@@ -501,7 +506,7 @@ function go(step, auto = false, browse = false) {
 
 function toggle() {
   if (!current()) return;
-  if (!started) { load(pos); return; }
+  if (!started || audio.error) { failedTracks.clear(); load(pos); return; }
   if (audio.paused) audio.play().catch(() => {}); else audio.pause();
 }
 
@@ -520,11 +525,36 @@ function prefetchNext() {
 }
 
 /* ---------- track menu ---------- */
+async function downloadTrack(t) {
+  closeSheet();
+  if (Number(new URL(t.src, location.href).searchParams.get("e")) < Date.now() / 1000 + 120) {
+    await refresh();
+    t = library.get(t.id);
+    if (!t) { toast("Обновите плейлист"); return; }
+  }
+  const url = new URL(t.src, location.href);
+  url.searchParams.set("download", "1");
+  const name = [t.performer, t.title].filter(Boolean).join(" — ").replace(/[\\/:*?"<>|]/g, "_");
+  const filename = (name.slice(0, 100) || "Трек") + (t.extension || ".mp3");
+  if (tg?.downloadFile && tg.isVersionAtLeast?.("8.0")) {
+    try {
+      tg.downloadFile({ url: url.href, file_name: filename }, (ok) => {
+        if (!ok) toast("Скачивание отменено");
+      });
+      return;
+    } catch {}
+  }
+  const link = document.createElement("a");
+  link.href = url.href; link.download = filename;
+  document.body.append(link); link.click(); link.remove();
+}
+
 function menu(t) {
   const from = selectedAlbum;
   const body = openSheet(t.title);
   body.append(
     button("Играть следующим", "choice", () => { closeSheet(); playNext(t); }),
+    button("Скачать трек", "choice", () => downloadTrack(t)),
     button("Добавить в альбом", "choice", () => chooseAlbum(t)),
   );
   if (from && !mainIds.includes(t.id)) {
@@ -679,16 +709,34 @@ audio.addEventListener("timeupdate", () => {
   $("cur").textContent = fmt(audio.currentTime); $("dur").textContent = fmt(audio.duration);
 });
 audio.addEventListener("loadstart", () => { seek.value = 0; paint(0); $("cur").textContent = "0:00"; });
-audio.addEventListener("playing", () => { $("card").classList.remove("loading"); prefetchNext(); });
+audio.addEventListener("playing", () => {
+  failedTracks.clear();
+  $("card").classList.remove("loading"); prefetchNext();
+});
 audio.addEventListener("canplay", () => $("card").classList.remove("loading"));
 audio.addEventListener("play", render);
 audio.addEventListener("pause", render);
 audio.addEventListener("ended", () => go(1, true));
-audio.addEventListener("error", () => {
+audio.addEventListener("error", async () => {
   if (!started || !audio.getAttribute("src")) return;
+  const version = playbackVersion, id = current()?.id;
+  if (!retried) {
+    const resume = audio.currentTime;
+    await refresh();
+    if (version !== playbackVersion || !started || current()?.id !== id) return;
+    load(pos, true, true);
+    if (resume > 0) audio.currentTime = resume;
+    return;
+  }
   $("card").classList.remove("loading");
-  toast("Трек не загрузился, включаю следующий");
-  if (order.length > 1) setTimeout(() => go(1, true), 1200);
+  failedTracks.add(id);
+  const next = (pos + 1) % order.length;
+  if (repeat === "one" || (!next && repeat === "off") || failedTracks.has(tracks[order[next]]?.id)) {
+    toast("Не удалось загрузить трек. Нажмите ▶ для повтора");
+    return;
+  }
+  toast("Трек недоступен, включаю следующий");
+  load(next);
 });
 if ("mediaSession" in navigator) {
   navigator.mediaSession.setActionHandler("play", toggle);
@@ -724,11 +772,18 @@ async function refresh() {
   try {
     const data = await api("api/playlist");
     if (version !== refreshVersion) return;
+    const firstLoad = !ready;
     ready = true;
     albums = data.albums || [];
     mainIds = data.tracks.map((track) => track.id);
     library = new Map([...data.tracks, ...(data.album_tracks || [])].map((track) => [track.id, track]));
-    syncQueue(); renderCollections(); render();
+    syncQueue();
+    if (firstLoad) {
+      const target = Number(new URLSearchParams(location.search).get("track"));
+      const index = tracks.findIndex((track) => track.id === target);
+      if (index >= 0) naturalOrder(index);
+    }
+    renderCollections(); render();
   } catch {
     if (version !== refreshVersion) return;
     if (ready) { toast("Не удалось обновить плейлист"); return; }
