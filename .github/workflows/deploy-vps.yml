@@ -300,32 +300,59 @@ jobs:
             "${ssh_cmd[@]}" bash -s -- "$GITHUB_SHA" <<'REMOTE'
           set -euo pipefail
           cd /opt/saveni
+          exec 9>/run/lock/saveni-update.lock
+          flock -n 9
           previous=$(git rev-parse HEAD)
-          git fetch origin main
-          git checkout --detach "$1"
-          if ! .venv/bin/pip install -q -r requirements.txt ||
-             ! .venv/bin/python -c 'import bot,media'; then
+          echo "Installed revision: $previous"
+          git diff --quiet HEAD
+          git fetch origin "$1"
+          git merge-base --is-ancestor "$previous" "$1"
+          systemctl is-active --quiet saveni
+          install -d -m 700 /var/backups/saveni
+          python3 - "$previous" <<'BACKUP'
+          import sqlite3, sys, tempfile
+          from pathlib import Path
+          target = Path(tempfile.mkdtemp(prefix=sys.argv[1][:12] + "-", dir="/var/backups/saveni"))
+          with sqlite3.connect("file:/var/lib/saveni/settings.sqlite3?mode=ro", uri=True) as src:
+              with sqlite3.connect(target / "settings.sqlite3") as dst:
+                  src.backup(dst)
+                  if dst.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                      raise SystemExit("Database backup verification failed")
+          print("Verified database snapshot:", target)
+          BACKUP
+          restart=false
+          rollback() {
+            echo "Restoring previous revision $previous"
             git checkout --detach "$previous"
-            exit 1
+            if [[ "$restart" == true ]]; then systemctl restart saveni; fi
+          }
+          git checkout --detach "$1"
+          trap rollback EXIT
+          if ! git diff --quiet "$previous" "$1" -- requirements.txt; then
+            .venv/bin/pip install -q -r requirements.txt
           fi
+          runuser -u saveni -- .venv/bin/python -B -m unittest discover
           started=$(date --iso-8601=seconds)
+          restart=true
           systemctl restart saveni
           ready=false
           for _ in {1..10}; do
             sleep 3
             if systemctl is-active --quiet saveni &&
-               journalctl -u saveni --since "$started" --no-pager -o cat | grep 'Run polling for bot @'; then
+               journalctl -u saveni --since "$started" --no-pager -o cat | grep 'Run polling for bot @savenibot' &&
+               curl -fsS --max-time 5 http://127.0.0.1:8080/ | cmp -s webapp/index.html -; then
               ready=true
               break
             fi
           done
           if [[ "$ready" != true ]]; then
-            journalctl -u saveni --since "$started" --no-pager -o cat |
-              sed -E 's/[0-9]{8,12}:[A-Za-z0-9_-]{30,}/[redacted]/g' | tail -25
-            git checkout --detach "$previous"
-            systemctl restart saveni
             exit 1
           fi
+          systemd-run --quiet --wait --pipe --collect -p User=saveni -p Group=saveni \
+            -p EnvironmentFile=/etc/saveni/bot.env -p WorkingDirectory=/opt/saveni \
+            /opt/saveni/.venv/bin/python -B -u -m deploy.check_runtime
+          trap - EXIT
+          echo "Activated revision: $(git rev-parse HEAD)"
           runuser -u saveni -- .venv/bin/python -u - <<'CHECK'
           import asyncio
           import subprocess
@@ -333,7 +360,7 @@ jobs:
           from pathlib import Path
           from tempfile import TemporaryDirectory
           from urllib.request import Request, urlopen
-          from deploy.check_media import check_shazam
+          from deploy.check_media import check_reel_song, check_shazam, report
           from media import MediaError, fetch, fetch_song, search_song_updates, search_songs
           def audio_duration(file):
               return float(subprocess.check_output(
@@ -402,6 +429,7 @@ jobs:
                       print(f"Hitmos {path}: {error}")
 
           async def main():
+              await report("Instagram song", check_reel_song())
               print(f"Shazam download verified: {await check_shazam()}")
               with TemporaryDirectory() as work:
                   try:
