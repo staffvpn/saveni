@@ -11,7 +11,7 @@ class MusicTest(unittest.IsolatedAsyncioTestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
-        self.enterContext(patch.multiple(media, SEARCH_CACHE={}, SONG_DURATIONS={}))
+        self.enterContext(patch.multiple(media, SEARCH_CACHE={}, SONG_DURATIONS={}, REEL_HINTS={}))
 
     async def tone(self, length=5):
         path = self.directory / f"tone-{length}.mp3"
@@ -64,6 +64,36 @@ class MusicTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(song.name, "Artist — Song")
         for title in ("Original Audio", "Оригинальная аудиодорожка", ""):
             self.assertIsNone(media.instagram_track([(3, "image", {"audio_title": title, "audio_artist": "Author"})]))
+
+    async def test_reel_reuses_audio_stream_and_recognition(self):
+        url = "https://www.instagram.com/reel/abc/"
+        cdn = "https://scontent.cdninstagram.com/path/audio.m4a"
+        info = {"formats": [{"ext": "m4a", "acodec": "aac", "vcodec": "none", "url": cdn}]}
+        sample = await self.tone(8)
+        track = media.RecognizedTrack("Song", "Artist")
+        with patch.object(media, "gallery_info", return_value=([], "")), \
+                patch.object(media, "ytdlp_metadata", return_value=info), \
+                patch.object(media, "download_urls", return_value=[sample]) as download, \
+                patch.object(media, "identify", return_value=track) as recognize:
+            _, actions = await media.inspect_gallery(url)
+            self.assertIn("recognize", actions)
+            for _ in range(2):
+                self.assertEqual(await media.identify_post(url, "instagram", None, self.directory), track)
+            download.assert_awaited_once_with([(cdn, ".m4a")], self.directory, allow_redirects=False)
+            recognize.assert_awaited_once()
+        media.REEL_HINTS[url] = (0, cdn, track)
+        self.assertEqual(media.reel_hint(url), (None, None))
+
+    async def test_reel_stream_requires_direct_cdn(self):
+        for url in ("https://example.com/a", "http://a.cdninstagram.com/audio",
+                    "https://a.cdninstagram.com.example.com/a", "https://user@a.cdninstagram.com/a"):
+            self.assertIsNone(media.reel_audio_url([{"ext": "m4a", "vcodec": "none", "url": url}]))
+
+    async def test_reel_button_survives_temporary_metadata_failure(self):
+        with patch.object(media, "gallery_info", side_effect=TimeoutError), \
+                patch.object(media, "ytdlp_metadata", return_value={}):
+            _, actions = await media.inspect_gallery("https://www.instagram.com/reel/abc/")
+            self.assertIn("recognize", actions)
 
     async def test_mixed_alphabets_and_versions(self):
         entries = [{"title": "Kosandra", "artist": "Miyagi", "url": "https://soundcloud.com/miyagi/kosandra"}]

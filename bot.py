@@ -393,6 +393,25 @@ def recognition_key(track):
     return f"recognized:{track.url or track.name.casefold()}"
 
 
+def cached_recording(track):
+    """An earlier catalog download may already have the requested full audio."""
+    key = recognition_key(track)
+    if file_id := cached_audio(key):
+        return file_id
+    if not track.artist:
+        return None
+    row = db.execute("""
+        SELECT t.file_id FROM tracks AS t JOIN audio_cache AS c ON c.file_id = t.file_id
+        WHERE t.shareable = 1 AND t.duration > 31 AND c.url LIKE 'https://%'
+          AND t.title = ? COLLATE NOCASE AND t.performer = ? COLLATE NOCASE
+        ORDER BY t.id DESC LIMIT 1
+    """, (track.title, track.artist)).fetchone()
+    if row:
+        remember_audio(row[0], key)
+        return row[0]
+    return None
+
+
 def recognition_buttons(message, user_id, track, *, original=None, track_id=None):
     actions = {"recognized_mp3": (track, original), "recognized_save": (track, original)}
     code = register_offer(message, user_id, actions)
@@ -559,7 +578,7 @@ async def deliver_song(message, user_id, selected, alternatives):
 
 async def save_recognized(bot, user_id, track, directory, *, clip=None):
     key = recognition_key(track) if clip is None else None
-    file_id = cached_audio(key) if key else None
+    file_id = cached_recording(track) if key else None
     track_id = track_by_file(db, file_id) if file_id else None
     if not track_id:
         if clip is None:
@@ -615,7 +634,7 @@ async def deliver_recognized_track(message, bot, user_id, track, *, to_playlist,
                     await message.reply(result, reply_markup=markup)
                     return
                 key = recognition_key(track)
-                if await send_cached(message, key, playlist_markup()):
+                if cached_recording(track) and await send_cached(message, key, playlist_markup()):
                     return
                 path, actual_url = await fetch_recognized_track(track, directory)
         except (RecordingUnavailable, TimeoutError):
@@ -942,11 +961,34 @@ async def receive_admin_input(message, bot):
         admin_input.setdefault(user_id, (action, channel_id))
 
 
+def restore_recognition(query, bot):
+    """Private recognition results sent by this bot can survive a restart."""
+    message = query.message
+    if (not message or not getattr(message, "text", None) or message.chat.type != ChatType.PRIVATE
+            or message.chat.id != query.from_user.id or not message.from_user or message.from_user.id != bot.id
+            or not message.reply_markup or not any(button.callback_data == query.data
+                for row in message.reply_markup.inline_keyboard for button in row)):
+        return None
+    lines = message.text.splitlines()
+    artist, sep, title = lines[0].partition(" — ")
+    if not sep or not artist or not title or len(lines) < 2:
+        return None
+    if not re.fullmatch(r"https://(?:www\.)?(?:shazam\.com|lis\.tn|song\.link)/\S+", lines[1]):
+        return None
+    return RecognizedTrack(title, artist, lines[1])
+
+
 @router.callback_query(F.data.startswith("media:"))
 async def choose(query, bot):
     _, code, action = query.data.split(":", maxsplit=2)
     offer = offers.get(code)
     if not offer or offer[0] < time.monotonic() or not query.message:
+        if action in {"recognized_mp3", "recognized_save"} and (track := restore_recognition(query, bot)):
+            await query.answer()
+            if await authorize(query.message, bot, query.from_user.id):
+                await deliver_recognized_track(query.message, bot, query.from_user.id, track,
+                                               to_playlist=action == "recognized_save")
+            return
         await query.answer("Меню истекло. Пришлите запрос заново.", show_alert=True)
         return
     _, user_id, chat_id, actions = offer

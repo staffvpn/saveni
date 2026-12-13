@@ -171,8 +171,50 @@ async def gallery_info(url):
     return items, description
 
 
+REEL_HINTS = {}
+
+
+def reel_hint(url):
+    hint = REEL_HINTS.get(url)
+    if hint and hint[0] > time.monotonic():
+        return hint[1:]
+    REEL_HINTS.pop(url, None)
+    return None, None
+
+
+def remember_reel(url, audio_url, track):
+    if not audio_url and not track:
+        return
+    if len(REEL_HINTS) >= 256:
+        REEL_HINTS.pop(next(iter(REEL_HINTS)))
+    REEL_HINTS[url] = (time.monotonic() + 1800, audio_url, track)
+
+
+def reel_audio_url(formats):
+    """Only use direct audio streams on Instagram's own CDN, never arbitrary post links."""
+    for fmt in formats:
+        if not isinstance(fmt, dict) or fmt.get("ext") != "m4a" or fmt.get("vcodec") != "none":
+            continue
+        url = fmt.get("url")
+        if not isinstance(url, str) or fmt.get("has_drm") or fmt.get("acodec") == "none":
+            continue
+        try:
+            parsed = urlsplit(url)
+            if (parsed.scheme == "https" and (parsed.hostname or "").endswith((".cdninstagram.com", ".fbcdn.net"))
+                    and parsed.username is None and parsed.port is None):
+                return url
+        except ValueError:
+            continue
+    return None
+
+
 async def inspect_gallery(url):
-    items, description = await gallery_info(url)
+    instagram = source_for(url) == "instagram"
+    try:
+        async with asyncio.timeout(18 if instagram else 105):
+            items, description = await gallery_info(url)
+    except TimeoutError:
+        items, description = [], ""
     extensions = [
         "." + str(metadata["extension"]).lower().lstrip(".")
         if metadata.get("extension") else Path(urlsplit(link).path).suffix.lower()
@@ -181,18 +223,26 @@ async def inspect_gallery(url):
     photos = sum(ext in PICTURES for ext in extensions)
     videos = sum(ext in VIDEOS for ext in extensions)
     audio = any(ext in AUDIO for ext in extensions)
-    tagged = instagram_track(items) if source_for(url) == "instagram" else None
+    previous_audio, previous_track = reel_hint(url) if instagram else (None, None)
+    tagged = (previous_track or instagram_track(items)) if instagram else None
+    audio_url = None
     if photos or videos or audio:
         details = items[0][2]
         audio = audio or bool(videos)
     else:
-        details = await ytdlp_metadata(url)
+        try:
+            async with asyncio.timeout(20 if instagram else 105):
+                details = await ytdlp_metadata(url)
+        except TimeoutError:
+            details = {}
         entries = details.get("entries")
         entries = entries if isinstance(entries, list) else [details]
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
             formats = entry.get("formats") or [entry]
+            if instagram and not audio_url:
+                audio_url = reel_audio_url(formats)
             has_video = any(isinstance(fmt, dict) and (
                 fmt.get("vcodec") not in {None, "none"} or
                 (fmt.get("ext") in {"mp4", "webm", "mov", "m4v"} and fmt.get("vcodec") != "none")
@@ -203,6 +253,12 @@ async def inspect_gallery(url):
                 or (has_video and fmt.get("vcodec") != "none" and fmt.get("acodec") is None)
             ) for fmt in formats)
         description = description or details.get("description") or ""
+    if instagram:
+        if audio_url or (tagged and not previous_track):
+            remember_reel(url, audio_url or previous_audio, tagged)
+        audio = audio or bool(previous_audio)
+        if not (photos or videos or audio or description or tagged) and "/reel/" in urlsplit(url).path:
+            return "Instagram Reel · Проверю звук по ссылке.", {"recognize", "audio", "video"}
     if not (photos or videos or audio or description or tagged):
         raise MediaError("Не получилось открыть публикацию. Пришлите видео или фрагмент звука до 20 МБ — попробую узнать песню.")
     author = next((str(value) for value in (details.get("username"), details.get("owner"),
@@ -221,12 +277,14 @@ async def inspect_gallery(url):
         parts.append("есть звук")
     if description:
         parts.append("есть текст")
+    if tagged and not (audio or videos):
+        parts.append("есть трек")
     summary = ", ".join(parts)
     if author:
         summary = f"{author} · {summary}"
     available = {action for action, present in (
         ("video", videos), ("photos", photos), ("text", description),
-        ("audio", audio), ("recognize", audio or tagged or (videos and source_for(url) == "instagram")),
+        ("audio", audio), ("recognize", audio or tagged or (videos and instagram)),
     ) if present}
     if photos + videos + bool(audio) + bool(description) > 1:
         available.add("all")
@@ -263,13 +321,13 @@ async def telegram_post(url):
     return text, list(dict.fromkeys(photos)), list(dict.fromkeys(videos))
 
 
-async def download_urls(items, directory):
+async def download_urls(items, directory, *, allow_redirects=True):
     files = []
     async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=120)) as session:
         for index, (link, extension) in enumerate(items[:MAX_ITEMS], start=1):
             target = directory / f"{index:02d}{extension}"
             try:
-                async with session.get(link) as response:
+                async with session.get(link, allow_redirects=allow_redirects) as response:
                     if response.status != 200:
                         continue
                     size = 0
@@ -536,6 +594,21 @@ async def fetch(url, source, directory, action):
     if source == "telegram":
         return await fetch_telegram(url, directory, action)
     if source in GALLERIES:
+        if source == "instagram" and action in {"recognize", "audio"}:
+            audio_url, _ = reel_hint(url)
+            if audio_url:
+                try:
+                    async with asyncio.timeout(15):
+                        cached = await download_urls([(audio_url, ".m4a")], directory, allow_redirects=False)
+                        if cached:
+                            await audio_info(cached[0])
+                            if action == "recognize":
+                                return cached, ""
+                            return [await extract_audio(cached[0], directory / "sound.mp3")], ""
+                except (MediaError, TimeoutError):
+                    pass
+                (directory / "01.m4a").unlink(missing_ok=True)
+                (directory / "sound.mp3").unlink(missing_ok=True)
         items, description = await gallery_info(url) if action in {"text", "all", "media"} else ([], "")
         if not description and (action == "text" or action in {"all", "media"} and source == "instagram"):
             description = (await ytdlp_metadata(url)).get("description") or ""
@@ -544,16 +617,20 @@ async def fetch(url, source, directory, action):
                 raise MediaError("У этой публикации не удалось получить текст.")
             return [], description
         extra = ["-o", "extractor.instagram.audio=merged"] if source == "instagram" and action in {"audio", "recognize"} else []
-        await run(sys.executable, "-m", "gallery_dl", "--ignore-config", *extra, "-D",
-                  str(directory), "--range", f"1-{MAX_ITEMS}", "--", url,
-                  timeout=180, allow_failure=True)
+        try:
+            await run(sys.executable, "-m", "gallery_dl", "--ignore-config", *extra, "-D",
+                      str(directory), "--range", f"1-{MAX_ITEMS}", "--", url,
+                      timeout=25 if action == "recognize" else 180, allow_failure=True)
+        except TimeoutError:
+            if action != "recognize":
+                raise
         files = ready_files(directory)
         usable = VIDEOS | AUDIO if action in {"audio", "recognize"} else VIDEOS
         if not any(path.suffix.lower() in usable for path in files) and (
             action in {"audio", "video", "recognize"} or not files
             or any(Path(urlsplit(item[1]).path).suffix.lower() in {".mp4", ".webm", ".mov"} for item in items)
         ):
-            await download_ytdlp(url, directory)
+            await download_ytdlp(url, directory, audio=action == "recognize")
             files = ready_files(directory)
         photos = [path for path in files if path.suffix.lower() in PICTURES]
         videos = [path for path in files if path.suffix.lower() in VIDEOS]
@@ -1002,9 +1079,9 @@ async def lookup_songs(source, query):
     if source == "audius":
         return await search_audius(query)
     engine = "ytsearch" if source == "youtube" else "scsearch"
-    search_query = f"{query} песня music" if source == "youtube" else query
+    search_query = f"{query} music" if source == "youtube" and len(query.split()) < 3 else query
     raw = await run(*ytdlp(), "--flat-playlist", "--dump-single-json",
-                    "--", f"{engine}8:{search_query}", timeout=13, allow_failure=True)
+                    "--", f"{engine}16:{search_query}", timeout=13, allow_failure=True)
     catalog = json.loads(raw)
     return catalog.get("entries") if isinstance(catalog, dict) else None
 
@@ -1101,7 +1178,7 @@ async def search_song_updates(query):
         for finished in asyncio.as_completed(tasks):
             ok, matches = await finished
             connected |= ok
-            additions = [match for match in matches if match[0] not in seen][:4]
+            additions = [match for match in matches if match[0] not in seen][:6]
             if additions:
                 seen.update(match[0] for match in additions)
                 results.extend(additions)
@@ -1623,6 +1700,9 @@ def instagram_track(items):
 
 
 async def identify_post(url, source, token, directory):
+    audio_url, known = reel_hint(url) if source == "instagram" else (None, None)
+    if known:
+        return known
     try:
         async with asyncio.timeout(90):
             samples, _ = await fetch(url, source, directory, "recognize")
@@ -1633,6 +1713,8 @@ async def identify_post(url, source, token, directory):
         try:
             async with asyncio.timeout(65):
                 if track := await identify(sample, token, directory):
+                    if source == "instagram":
+                        remember_reel(url, audio_url, track)
                     return track
         except (MediaError, TimeoutError) as exc:
             error = exc

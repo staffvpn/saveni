@@ -157,6 +157,32 @@ class PlaylistTest(unittest.IsolatedAsyncioTestCase):
             await bot.search_and_send(self.message, 77, "Låpsley    Womxn", self.directory)
         self.assertEqual(self.message.reply_audio.await_args.args[0], "file")
 
+    async def test_previous_recognition_button_after_restart_reuses_catalog_audio(self):
+        webapp.save_track(self.db, self.audio)
+        bot.remember_audio("file", "https://soundcloud.com/artist/song")
+        await bot.send_track_result(self.message, 77, self.track, ("instagram", "url"))
+        result = self.message.reply.await_args
+        self.message.text = result.args[0]
+        self.message.reply_markup = result.kwargs["reply_markup"]
+        self.telegram.id = 123
+        self.message.from_user = SimpleNamespace(id=self.telegram.id)
+        bot.offers.clear()
+        data = self.message.reply_markup.inline_keyboard[0][1].callback_data
+        query = SimpleNamespace(message=self.message, from_user=SimpleNamespace(id=99), data=data, answer=AsyncMock())
+        await bot.choose(query, self.telegram)
+        self.assertEqual(await self.playlist(99), [])
+        query.from_user.id = 77
+        with patch.object(bot, "fetch_recognized_track") as fetch:
+            await bot.choose(query, self.telegram)
+            fetch.assert_not_awaited()
+        self.assertEqual((await self.playlist())[0]["title"], self.track.title)
+        self.telegram.send_audio.assert_not_awaited()
+
+    async def test_recognition_never_reuses_private_upload(self):
+        webapp.save_track(self.db, self.audio, shareable=False)
+        bot.remember_audio("file", "https://soundcloud.com/artist/song")
+        self.assertIsNone(bot.cached_recording(self.track))
+
     async def test_search_and_playlist_button(self):
         self.message.reply_audio.return_value = SimpleNamespace(audio=self.audio, edit_reply_markup=AsyncMock())
         with patch.object(bot, "best_matches", return_value=[("url", "lmusic", "Womxn", "Låpsley")]), \

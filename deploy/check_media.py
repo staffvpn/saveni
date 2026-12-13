@@ -10,7 +10,7 @@ from urllib.request import urlopen, urlretrieve
 
 from media import (
     MediaError, audio_info, fetch, fetch_from_label, fetch_recognized_track, identify, identify_post,
-    published_music_title, search_songs,
+    inspect_gallery, published_music_title, search_songs,
 )
 
 
@@ -57,7 +57,11 @@ async def check_reel_song():
     """Exercise the recognition button without touching the bot's DB or Telegram."""
     with TemporaryDirectory() as work:
         directory = Path(work)
-        track = await identify_post("https://www.instagram.com/reel/CDUMkliABpa/", "instagram", None, directory)
+        url = "https://www.instagram.com/reel/CDUMkliABpa/"
+        _, actions = await inspect_gallery(url)
+        if "recognize" not in actions:
+            raise MediaError("Нет кнопки распознавания для Reel.")
+        track = await identify_post(url, "instagram", None, directory)
         if not track or track.title.casefold() != "womxn":
             raise MediaError("Контрольный Reel не распознан.")
         path, _ = await fetch_recognized_track(track, directory)
