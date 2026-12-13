@@ -11,7 +11,14 @@ class MusicTest(unittest.IsolatedAsyncioTestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
-        self.enterContext(patch.multiple(media, SEARCH_CACHE={}, SONG_DURATIONS={}, REEL_HINTS={}))
+        self.recent = media.RecentRecordings()
+        self.enterContext(patch.multiple(media, SEARCH_CACHE={}, SONG_DURATIONS={}, REEL_HINTS={},
+                                         RECENT_RECORDINGS=self.recent))
+        self.addCleanup(self.clear_recent)
+
+    def clear_recent(self):
+        for key in list(self.recent.items):
+            self.recent.discard(key)
 
     async def tone(self, length=5):
         path = self.directory / f"tone-{length}.mp3"
@@ -191,6 +198,42 @@ class MusicTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(media.RecordingUnavailable):
                 await media.fetch_song(candidate, self.directory)
             download.assert_awaited_once()
+
+    async def test_recent_verified_file_survives_job_cleanup_and_source_outage(self):
+        audio = await self.tone(36)
+        public = ("https://lmusic.kz/mp3/artist-song/1", "lmusic", "Song", "Artist")
+        chosen = ("https://soundcloud.com/artist/song", "soundcloud", "Song", "Artist")
+        track = media.RecognizedTrack("Song", "Artist")
+        with patch.object(media, "best_matches", return_value=[public]), \
+                patch.object(media, "fetch", side_effect=[([audio], ""), media.MediaError("offline")]) as fetch:
+            first, _ = await media.fetch_recognized_track(track, self.directory)
+            data = first.read_bytes()
+            first.unlink()
+            with tempfile.TemporaryDirectory() as request:
+                cached, url = await media.fetch_song(chosen, Path(request))
+                self.assertEqual(url, public[0])
+                self.assertEqual([request.args[0] for request in fetch.await_args_list], [public[0], chosen[0]])
+                self.clear_recent()
+                self.assertEqual(cached.read_bytes(), data)
+        with patch.object(media, "best_matches", return_value=[]):
+            with self.assertRaises(media.RecordingUnavailable):
+                await media.fetch_recognized_track(track, self.directory)
+
+    async def test_recent_copy_respects_artist_version_duration_and_storage_limit(self):
+        path = await self.tone(35)
+        self.recent.limit = path.stat().st_size
+        key = ("artist", "song", "")
+        self.recent.remember(key, path, "https://music.yandex.ru/track/123")
+        self.assertFalse(self.recent.items)
+        self.recent.remember(key, path, "https://lmusic.kz/mp3/artist-song/2")
+        self.assertIn(key, self.recent.items)
+        with patch.object(media, "best_matches", return_value=[]):
+            for artist, title, isrc in [("X", "Song", ""), ("Artist", "Song (Live)", ""), ("Artist", "Song", "ID")]:
+                with self.assertRaises(media.RecordingUnavailable):
+                    await media.resolve_recording(title, artist, self.directory, isrc=isrc)
+        self.assertIsNone(await self.recent.retrieve(key, self.directory, 220))
+        self.recent.remember(("artist", "other", ""), path, "https://lmusic.kz/mp3/artist-other/3")
+        self.assertNotIn(key, self.recent.items)
 
     async def test_reject_thirty_second_preview(self):
         preview = await self.tone(30)

@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -1394,7 +1395,7 @@ async def fetch_song(selected, directory, alternatives=()):
     return await resolve_recording(title, artist, directory, [selected, *alternatives], selected_url=url)
 
 
-async def checked_mp3(files, expected=None, *, reference=None):
+async def checked_mp3(files, expected=None, *, reference=None, minimum=1):
     for path in files:
         if path.suffix.lower() != ".mp3" or not 0 < path.stat().st_size <= MAX_UPLOAD:
             continue
@@ -1408,9 +1409,65 @@ async def checked_mp3(files, expected=None, *, reference=None):
         # A different catalog can list a slightly longer edition of the same song.
         if not expected and reference and duration < reference * 0.85:
             continue
-        if codec == "mp3" and duration >= 1 and (expected or not 29.5 <= duration <= 30.5):
+        if codec == "mp3" and duration >= minimum and not 29.5 <= duration <= 30.5:
             return path
     raise MediaError("Источник выдал фрагмент или повреждённый файл.")
+
+
+class RecentRecordings:
+    """Briefly retain validated public MP3s between jobs, even before a Telegram file_id exists."""
+    def __init__(self, limit=96 * 1024 * 1024, lifetime=300):
+        self.limit = limit
+        self.lifetime = lifetime
+        self.items = {}
+
+    def discard(self, key):
+        if entry := self.items.pop(key, None):
+            temp, _, _, timer = entry
+            timer.cancel()
+            temp.cleanup()
+
+    def remember(self, key, path, url):
+        if not key or source_for(url) not in {"youtube", "lmusic", "archive", "audius", "jamendo", "bandcamp"}:
+            return
+        try:
+            size = path.stat().st_size
+            if size > self.limit:
+                return
+            temp = tempfile.TemporaryDirectory(prefix="saveni-recent-")
+            try:
+                # Each request owns a link. Expiry cannot interrupt an in-flight upload.
+                os.link(path, Path(temp.name) / "audio.mp3")
+            except OSError:
+                temp.cleanup()
+                return
+        except OSError:
+            return
+        self.discard(key)
+        while self.items and (len(self.items) >= 16 or sum(i[2] for i in self.items.values()) + size > self.limit):
+            self.discard(next(iter(self.items)))
+        timer = asyncio.get_running_loop().call_later(self.lifetime, self.discard, key)
+        self.items[key] = temp, url, size, timer
+
+    async def retrieve(self, key, directory, expected):
+        if key not in self.items:
+            return None
+        temp, url, _, _ = self.items[key]
+        path = directory / "recent.mp3"
+        try:
+            os.link(Path(temp.name) / "audio.mp3", path)
+        except OSError:
+            return None
+        try:
+            await checked_mp3([path], expected, minimum=31)
+        except (MediaError, TimeoutError, OSError):
+            path.unlink(missing_ok=True)
+            return None
+        logging.info("Using a recently verified copy from %s", source_for(url))
+        return path, url
+
+
+RECENT_RECORDINGS = RecentRecordings()
 
 
 async def resolve_recording(title, artist, directory, initial=(), *, selected_url=None, isrc=""):
@@ -1419,6 +1476,8 @@ async def resolve_recording(title, artist, directory, initial=(), *, selected_ur
     providers = set()
     limit = 6
     key = recording_key(title, artist)
+    # Exact credits and edition only. Never use a less specific hit for a known ISRC.
+    recent_key = (artist.strip().casefold(), title.strip().casefold(), isrc.casefold()) if artist.strip() else None
     reference = SONG_DURATIONS.get(selected_url)
     uncertain = {}
     title_words = song_words(re.split(r"[(\[]", title)[0])
@@ -1430,6 +1489,7 @@ async def resolve_recording(title, artist, directory, initial=(), *, selected_ur
             path = await checked_mp3(files, SONG_DURATIONS.get(url), reference=reference)
             if verify and not await matches_isrc(path, isrc, folder):
                 return None
+            RECENT_RECORDINGS.remember(recent_key, path, url)
             return path, url
 
     async def try_candidates(candidates, *, verify=False):
@@ -1465,6 +1525,8 @@ async def resolve_recording(title, artist, directory, initial=(), *, selected_ur
 
     if result := await try_candidates(initial):
         return result
+    if recent := await RECENT_RECORDINGS.retrieve(recent_key, directory, reference):
+        return recent
     for query in recording_queries(title, artist):
         if len(attempted) >= limit:
             break

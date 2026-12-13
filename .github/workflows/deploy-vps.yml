@@ -378,6 +378,8 @@ jobs:
                   if file.suffix != ".mp3" or not 195 <= duration <= 220:
                       print(f"Loose Cannon {label}: incomplete or mismatched audio ({duration:.1f}s)")
                       return False
+                  if file.name == "recent.mp3":
+                      print(f"Loose Cannon {label}: reused a recent verified download after source failure")
                   print(f"Loose Cannon {label}: full MP3 verified; {duration:.1f}s; {actual_url}")
                   return True
 
