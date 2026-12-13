@@ -60,6 +60,10 @@ class RecordingUnavailable(MediaError):
     """All matching publications have been tried."""
 
 
+class RecognitionUnavailable(MediaError):
+    """The sample has audio, but recognition could not complete."""
+
+
 class TemporarySourceError(MediaError):
     """A network or server failure that can be retried after trying other sources."""
 
@@ -1138,6 +1142,16 @@ def catalog_query(query):
                            flags=re.I).split()) or query
 
 
+def alternate_query(query):
+    """Retry pasted filenames and publishing labels without changing the edition."""
+    text = re.sub(r"\.(?:mp3|m4a|flac|ogg|wav)\s*$", "", query, flags=re.I)
+    text = re.sub(r"\b(?:official(?: music)? (?:audio|video)|lyric video|официальный клип|"
+                  r"скачать(?: песню)?|mp3|(?:128|192|256|320)\s*(?:kbps|кбит/с))\b", " ", text,
+                  flags=re.I)
+    text = " ".join(re.findall(r"[^\W_]+", text.casefold()))
+    return text if len(text.split()) >= 2 and text != query.casefold() else ""
+
+
 async def search_song_updates(query):
     normalized = " ".join(query.casefold().split())
     now = time.monotonic()
@@ -1202,7 +1216,7 @@ async def search_song_updates(query):
     if not results:
         if not connected:
             raise MediaError("Сервисы поиска музыки сейчас недоступны. Попробуйте позже.")
-        raise MediaError("Не нашёл совпадений. Попробуйте указать название и исполнителя.")
+        raise MediaError("Поиск по названию не дал результата. Пришлите ссылку на ролик или отрывок со звуком.")
     if len(SEARCH_CACHE) >= 256:
         SEARCH_CACHE.pop(next(iter(SEARCH_CACHE)))
     SEARCH_CACHE[normalized] = (time.monotonic() + 300, results)
@@ -1238,21 +1252,26 @@ def match_score(query, title, artist, source):
 
 async def best_matches(query, limit=3):
     """The closest recordings for a title, best first."""
-    latin = query.casefold().translate(TRANSLIT)
-    try:
-        tracks = await search_songs(query)
-    except MediaError:
-        if latin == query.casefold():
-            raise
-        return await best_matches(latin, limit)
-    if latin != query.casefold() and all(has_extra_edition(query, item) for item in tracks):
+    clean = alternate_query(query)
+    latin = (clean or query).casefold().translate(TRANSLIT)
+    tracks, seen = [], set()
+    error = None
+    for variant in dict.fromkeys([query, clean, latin if latin != (clean or query).casefold() else ""]):
+        if not variant:
+            continue
         try:
-            more = await search_songs(latin)
-        except MediaError:
-            pass
-        else:
-            seen = {entry[0] for entry in tracks}
-            tracks = tracks + [entry for entry in more if entry[0] not in seen]
+            more = await search_songs(variant)
+        except MediaError as exc:
+            error = exc
+            continue
+        for entry in more:
+            if entry[0] not in seen:
+                tracks.append(entry)
+                seen.add(entry[0])
+        if any(not has_extra_edition(query, item) for item in tracks):
+            break
+    if not tracks:
+        raise error or MediaError("Пришлите название, ссылку или отрывок песни.")
     ranked = sorted(tracks, key=lambda item: match_score(query, item[2], item[3], item[1]), reverse=True)
     return ranked[:limit]
 
@@ -1761,6 +1780,8 @@ async def identify_post(url, source, token, directory):
             pass
     if not samples:
         raise MediaError("Не удалось получить звук по ссылке. Пришлите само видео или аудио до 20 МБ.")
+    if isinstance(error, RecognitionUnavailable):
+        raise error
     if error:
         raise MediaError("Не получилось проверить звук. Пришлите другой фрагмент с музыкой или повторите позже.") from error
     return None
@@ -1797,7 +1818,7 @@ async def identify(sample, token, directory):
             if not token:
                 break
     if not completed:
-        raise MediaError("Сервис распознавания временно недоступен. Попробуйте позже.")
+        raise RecognitionUnavailable("Сервис распознавания временно недоступен.")
     # Reels are often sped up or slowed down with a matching pitch change.
     if duration >= 6 and shazam_available:
         for rate in (40572, 47628):

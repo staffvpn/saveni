@@ -5,6 +5,7 @@ import re
 import secrets
 import sqlite3
 import time
+import unicodedata
 from hashlib import sha1
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,8 +30,9 @@ from webapp import (
     save_track, track_by_file,
 )
 from media import (
-    extract_audio, RecognizedTrack, RecordingUnavailable, audio_cover, GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
-    best_matches, match_score, collection_items, collection_track, is_collection, find_link, identify,
+    extract_audio, RecognizedTrack, RecordingUnavailable, RecognitionUnavailable, audio_cover,
+    GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
+    alternate_query, best_matches, match_score, collection_items, collection_track, is_collection, find_link, identify,
     inspect, inspect_gallery, inspect_telegram, identify_post, fetch_music_link, fit_playlist, has_extra_edition,
     fetch_recognized_track, fetch_song, search_song_updates, SEARCH_SOURCES, spotify_recording, spotify_reference,
 )
@@ -393,13 +395,29 @@ def recognition_key(track):
     return f"recognized:{track.url or track.name.casefold()}"
 
 
+def catalog_name(text):
+    """Preserve word order, edition and guest names across catalogs."""
+    text = unicodedata.normalize("NFKD", text.casefold())
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = re.sub(r"\b(?:ft|featuring)\b", "feat", text)
+    return " ".join(re.findall(r"[^\W_]+", text))
+
+
+def catalog_key(artist, title):
+    return f"recording:{catalog_name(artist)}|{catalog_name(title)}"
+
+
 def cached_recording(track):
     """An earlier catalog download may already have the requested full audio."""
     key = recognition_key(track)
-    if file_id := cached_audio(key):
+    if (file_id := cached_audio(key)) and track_by_file(db, file_id):
         return file_id
     if not track.artist:
         return None
+    alias = catalog_key(track.artist, track.title)
+    if (file_id := cached_audio(alias)) and track_by_file(db, file_id):
+        remember_audio(file_id, key)
+        return file_id
     row = db.execute("""
         SELECT t.file_id FROM tracks AS t JOIN audio_cache AS c ON c.file_id = t.file_id
         WHERE t.shareable = 1 AND t.duration > 31 AND c.url LIKE 'https://%'
@@ -424,11 +442,11 @@ def recognition_buttons(message, user_id, track, *, original=None, track_id=None
     return keyboard([buttons])
 
 
-async def offer_original(message, user_id, original, track=None):
+async def offer_original(message, user_id, original, track=None, *, reason=None):
     """Never silently substitute a clip for a full song."""
     source = "ролика" if original[0] != "upload" else "файла"
-    label = (f"{track.name}\nПолная версия сейчас недоступна." if track
-             else "Не разобрал название. Попробуйте прислать отрывок с более чистым звуком.")
+    label = reason or (f"{track.name}\nПолная версия сейчас недоступна." if track
+                       else "Не разобрал название. Попробуйте прислать отрывок с более чистым звуком.")
     await message.reply(
         f"{label}\n\nЭти кнопки сохранят только звук из вашего {source}.",
         reply_markup=recognition_buttons(message, user_id, None, original=original),
@@ -513,16 +531,25 @@ def song_label(title, artist, source):
 async def search_and_send(message, user_id, text, directory):
     """A song name gets the single closest recording; other versions wait behind a button."""
     key = "query:" + " ".join(text.casefold().split())
+
+    async def cached_result():
+        for lookup in dict.fromkeys([key, "catalog:" + catalog_name(alternate_query(text) or text)]):
+            if await send_cached(message, lookup, playlist_markup()):
+                return True
+        return False
+
     try:
         ranked = await best_matches(text, limit=9)
     except MediaError:
-        if await send_cached(message, key, playlist_markup()):
+        if await cached_result():
             return
         raise
     actions = {f"song{index}": entry for index, entry in enumerate(ranked)}
     actions["versions"] = text
     code = register_offer(message, user_id, actions)
     if has_extra_edition(text, ranked[0]):
+        if await cached_result():
+            return
         await show_versions(message, code, actions, include_first=True)
         return
     rows = playlist_markup().inline_keyboard
@@ -535,7 +562,7 @@ async def search_and_send(message, user_id, text, directory):
     try:
         path, actual_url = await fetch_song(ranked[0], directory, ranked[1:])
     except MediaError:
-        if await send_cached(message, key, keyboard(rows)):
+        if await cached_result():
             return
         if len(ranked) == 1:
             raise
@@ -740,8 +767,12 @@ async def process_link(message, user_id, url, source, action):
         return
     async def job(directory):
         if action == "recognize":
-            async with asyncio.timeout(140):
-                track = await identify_post(url, source, audd_token, directory)
+            try:
+                async with asyncio.timeout(140):
+                    track = await identify_post(url, source, audd_token, directory)
+            except RecognitionUnavailable as error:
+                await offer_original(message, user_id, (source, url), reason=str(error))
+                return False
             return await send_track_result(message, user_id, track, (source, url))
         if action == "audio" and source == "spotify":
             _, identifier = spotify_reference(url)
@@ -1056,7 +1087,11 @@ async def recognize_message(message, bot):
     async def job(directory):
         sample = directory / "sample"
         await bot.download(media, destination=sample)
-        track = await identify(sample, audd_token, directory)
+        try:
+            track = await identify(sample, audd_token, directory)
+        except RecognitionUnavailable as error:
+            await offer_original(message, message.from_user.id, ("upload", media.file_id), reason=str(error))
+            return False
         return await send_track_result(message, message.from_user.id, track, ("upload", media.file_id))
     await perform(message, message.from_user.id, job, "recognition")
 
@@ -1138,6 +1173,14 @@ async def send_cached(message, key, markup):
 
 
 def remember_audio(file_id, *urls):
+    # Only index full catalog downloads. Never index a voice message or a private upload.
+    if any(url.startswith("https://") for url in urls):
+        row = db.execute("""
+            SELECT performer, title FROM tracks
+            WHERE file_id = ? AND shareable = 1 AND duration > 31 AND audio_suffix = '.mp3'
+        """, (file_id,)).fetchone()
+        if row and all(catalog_name(field) for field in row):
+            urls = (*urls, catalog_key(*row), "catalog:" + catalog_name(" ".join(row)))
     with db:
         db.executemany("INSERT OR REPLACE INTO audio_cache VALUES (?, ?)",
                        ((url, file_id) for url in dict.fromkeys(urls)))

@@ -127,6 +127,20 @@ class PlaylistTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.playlist(), [])
         self.telegram.send_audio.assert_not_awaited()
 
+    async def test_service_outage_offers_only_original_after_explicit_choice(self):
+        error = media.RecognitionUnavailable("Сервис распознавания временно недоступен.")
+        with patch.object(bot, "identify_post", side_effect=error), \
+                patch.object(bot, "original_audio", return_value=self.file) as extract:
+            await bot.process_link(self.message, 77, self.message.text, "instagram", "recognize")
+            prompt = self.message.reply.await_args
+            self.assertIn("только звук", prompt.args[0])
+            extract.assert_not_awaited()
+            self.message.reply_audio.assert_not_awaited()
+            await self.press("Скачать MP3", prompt)
+            extract.assert_awaited_once()
+        self.assertEqual(await self.playlist(), [])
+        self.message.reply_audio.assert_awaited_once()
+
     async def test_clip_requires_separate_choice_and_is_not_shared(self):
         await bot.send_track_result(self.message, 77, None, ("upload", "file-id"))
         self.assertEqual(await self.playlist(), [])
@@ -156,6 +170,28 @@ class PlaylistTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "best_matches", side_effect=media.MediaError("offline")):
             await bot.search_and_send(self.message, 77, "Låpsley    Womxn", self.directory)
         self.assertEqual(self.message.reply_audio.await_args.args[0], "file")
+
+    async def test_recognition_and_pasted_filename_reuse_catalog_during_outage(self):
+        webapp.save_track(self.db, self.audio)
+        bot.remember_audio("file", "https://soundcloud.com/artist/song")
+        track = media.RecognizedTrack("Womxn", "Lapsley")
+        with patch.object(bot, "best_matches", side_effect=media.MediaError("offline")), \
+                patch.object(bot, "fetch_recognized_track") as fetch:
+            await bot.search_and_send(self.message, 77, "LAPSLEY — Womxn.mp3", self.directory)
+            self.assertEqual(self.message.reply_audio.await_args.args[0], "file")
+            self.assertEqual(await self.playlist(), [])
+            self.assertIsNone(bot.cached_recording(media.RecognizedTrack("Womxn (Live)", "Lapsley")))
+            await bot.deliver_recognized_track(self.message, self.telegram, 77, track, to_playlist=True)
+            fetch.assert_not_awaited()
+        self.assertEqual(len(await self.playlist()), 1)
+
+    async def test_private_track_cannot_be_found_by_filename(self):
+        webapp.save_track(self.db, self.audio, shareable=False)
+        bot.remember_audio("file", "https://soundcloud.com/artist/song")
+        with patch.object(bot, "best_matches", side_effect=media.MediaError("offline")):
+            with self.assertRaises(media.MediaError):
+                await bot.search_and_send(self.message, 77, "Lapsley — Womxn.mp3", self.directory)
+        self.message.reply_audio.assert_not_awaited()
 
     async def test_previous_recognition_button_after_restart_reuses_catalog_audio(self):
         webapp.save_track(self.db, self.audio)

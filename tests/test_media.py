@@ -37,6 +37,14 @@ class MusicTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await media.identify(path, None, self.directory))
             shazam.assert_awaited_once()
 
+    async def test_broken_service_distinct_from_missing_sound(self):
+        path = await self.tone()
+        with patch.object(media, "fetch", return_value=([path], "")), \
+                patch.object(media, "identify_with_shazam", side_effect=media.MediaError()), \
+                patch.object(media, "gallery_info", return_value=([], "")):
+            with self.assertRaises(media.RecognitionUnavailable):
+                await media.identify_post("link", "instagram", None, self.directory)
+
     async def test_adjusted_audio_when_original_speed_does_not_match(self):
         path = await self.tone(10)
         track = media.RecognizedTrack("Song", "Singer")
@@ -113,6 +121,19 @@ class MusicTest(unittest.IsolatedAsyncioTestCase):
             ranked = await media.best_matches("Мияги Kosandra")
             self.assertEqual(ranked[0], original)
             self.assertEqual(search.await_args.args[0], "miyagi kosandra")
+
+    async def test_retry_pasted_filename_without_losing_edition(self):
+        track = ("file", "soundcloud", "Yellow (Live)", "Coldplay")
+        with patch.object(media, "search_songs", side_effect=[media.MediaError(), [track]]) as search:
+            result = await media.best_matches("Coldplay — Yellow (Live) [Official Video].mp3")
+            self.assertEqual(result, [track])
+            self.assertEqual(search.await_args.args[0], "coldplay yellow live")
+
+    async def test_failed_query_does_not_repeat_identical_search(self):
+        with patch.object(media, "search_songs", side_effect=media.MediaError("offline")) as search:
+            with self.assertRaisesRegex(media.MediaError, "offline"):
+                await media.best_matches("Artist Song")
+            search.assert_awaited_once_with("Artist Song")
 
     async def test_catalog_failure_isolated_and_cached(self):
         async def lookup(source, _):
