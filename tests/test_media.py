@@ -150,6 +150,27 @@ class MusicTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(media, "fetch", side_effect=[([short], ""), ([full], "")]):
             self.assertEqual(await media.fetch_song(selected, self.directory, [alternative]), (full, "second"))
 
+    async def test_second_pass_tries_guest_credit_and_retries_timeout(self):
+        track = media.RecognizedTrack("Song (feat. Guest)", "Artist")
+        candidate = ("published", "youtube", "Artist - Song (ft. Guest)", "Label")
+        audio = await self.tone(7)
+        with patch.object(media, "best_matches", side_effect=[[], [candidate], []]) as search, \
+                patch.object(media, "fetch", side_effect=[TimeoutError, ([audio], "")]) as download, \
+                patch.object(media.asyncio, "sleep") as backoff:
+            result = await media.fetch_recognized_track(track, self.directory)
+            self.assertEqual(result, (audio, "published"))
+            self.assertEqual(search.await_args_list[1].args[0], "artist song guest")
+            self.assertEqual(download.await_count, 2)
+            backoff.assert_awaited_once_with(2)
+
+    async def test_permanent_failure_does_not_trigger_network_retry(self):
+        candidate = ("blocked", "youtube", "Song", "Artist")
+        with patch.object(media, "best_matches", return_value=[candidate]), \
+                patch.object(media, "fetch", side_effect=media.MediaError("unavailable")) as download:
+            with self.assertRaises(media.RecordingUnavailable):
+                await media.fetch_song(candidate, self.directory)
+            download.assert_awaited_once()
+
     async def test_reject_thirty_second_preview(self):
         preview = await self.tone(30)
         with self.assertRaises(media.MediaError):

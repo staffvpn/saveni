@@ -60,6 +60,10 @@ class RecordingUnavailable(MediaError):
     """All matching publications have been tried."""
 
 
+class TemporarySourceError(MediaError):
+    """A network or server failure that can be retried after trying other sources."""
+
+
 def source_for(url):
     try:
         parts = urlsplit(url)
@@ -113,7 +117,10 @@ async def run(*args, timeout=100, allow_failure=False):
         await process.wait()
         raise
     if process.returncode and not allow_failure:
-        raise MediaError(source_error(errors.decode("utf-8", errors="replace")))
+        message = errors.decode("utf-8", errors="replace")
+        if re.search(r"timed out|connection reset|temporary failure|http error 50[0234]", message, re.I):
+            raise TemporarySourceError(source_error(message))
+        raise MediaError(source_error(message))
     return output
 
 
@@ -1126,6 +1133,11 @@ def match_songs(source, entries, terms):
     return [item for _, item in sorted(matches.values(), key=lambda value: value[0], reverse=True)]
 
 
+def catalog_query(query):
+    return " ".join(re.sub(r"\s*[(\[](?:feat\.?|ft\.?|featuring)\s+[^)\]]*[)\]]", " ", query,
+                           flags=re.I).split()) or query
+
+
 async def search_song_updates(query):
     normalized = " ".join(query.casefold().split())
     now = time.monotonic()
@@ -1134,8 +1146,7 @@ async def search_song_updates(query):
         yield cached[1]
         return
 
-    main_query = " ".join(re.sub(r"\s*[(\[](?:feat\.?|ft\.?|featuring)\s+[^)\]]*[)\]]", " ", query,
-                                 flags=re.I).split()) or query
+    main_query = catalog_query(query)
     terms = set(re.findall(r"[^\W_]+", main_query.casefold()))
     if not terms:
         raise MediaError("Напишите название песни или имя исполнителя.")
@@ -1334,11 +1345,13 @@ class RecognizedTrack:
 
 def recording_queries(title, artist):
     plain = " ".join(filter(None, (artist, title)))
+    with_guests = re.sub(r"(?:\s+[(\[]?|[(\[])(?:feat(?:uring)?|ft)\.?\s+([^)\]]+)[)\]]?", r" \1", plain,
+                         flags=re.I)
     clean = re.split(r"\s+[(\[]?(?:feat(?:uring)?|ft)\.?\s", title, maxsplit=1, flags=re.I)[0]
     clean = re.sub(r"\s*(?:[-–—]\s*|[(\[])(?:\d{4}\s+)?(?:remaster(?:ed)?|official (?:video|audio)|"
                    r"original version|from\s+[\"“]).*$", "", clean, flags=re.I).strip() or title
     simple = " ".join(filter(None, (primary_artist(artist), clean)))
-    return list(dict.fromkeys(q.casefold().strip() for q in (plain, simple, clean) if q.strip()))
+    return list(dict.fromkeys(catalog_query(q).casefold() for q in (plain, simple, with_guests, clean) if q.strip()))
 
 
 async def fetch_recognized_track(track, directory):
@@ -1383,12 +1396,22 @@ async def checked_mp3(files, expected=None, *, reference=None):
 
 async def resolve_recording(title, artist, directory, initial=(), *, selected_url=None, isrc=""):
     attempted = set()
+    retryable = []
     providers = set()
     limit = 6
     key = recording_key(title, artist)
     reference = SONG_DURATIONS.get(selected_url)
     uncertain = {}
     title_words = song_words(re.split(r"[(\[]", title)[0])
+
+    async def download(url, source, folder, verify):
+        folder.mkdir()
+        async with asyncio.timeout(35):
+            files, _ = await fetch(url, source, folder, "audio")
+            path = await checked_mp3(files, SONG_DURATIONS.get(url), reference=reference)
+            if verify and not await matches_isrc(path, isrc, folder):
+                return None
+            return path, url
 
     async def try_candidates(candidates, *, verify=False):
         nonlocal reference
@@ -1412,16 +1435,12 @@ async def resolve_recording(title, artist, directory, initial=(), *, selected_ur
                 continue
             attempted.add(url)
             providers.add(source)
-            folder = directory / f"source-{len(attempted)}"
-            folder.mkdir()
             try:
-                async with asyncio.timeout(35):
-                    files, _ = await fetch(url, source, folder, "audio")
-                    path = await checked_mp3(files, SONG_DURATIONS.get(url), reference=reference)
-                    if verify and not await matches_isrc(path, isrc, folder):
-                        continue
-                    return path, url
-            except (MediaError, TimeoutError, aiohttp.ClientError, YandexMusicError, ValueError) as error:
+                if result := await download(url, source, directory / f"source-{len(attempted)}", verify):
+                    return result
+            except (TimeoutError, TemporarySourceError, aiohttp.ClientConnectionError):
+                retryable.append((url, source, verify))
+            except (MediaError, aiohttp.ClientError, YandexMusicError, ValueError) as error:
                 logging.warning("Song download failed (%s): %s", source, type(error).__name__)
         return None
 
@@ -1438,6 +1457,14 @@ async def resolve_recording(title, artist, directory, initial=(), *, selected_ur
             return result
     if uncertain and (result := await try_candidates(list(uncertain.values())[:3], verify=True)):
         return result
+    if retryable:
+        await asyncio.sleep(2)
+        url, source, verify = retryable[0]
+        try:
+            if result := await download(url, source, directory / "retry", verify):
+                return result
+        except (MediaError, TimeoutError, aiohttp.ClientError, YandexMusicError, ValueError):
+            pass
     raise RecordingUnavailable("Полную запись пока не удалось получить. Попробуйте другую ссылку или перешлите MP3.")
 
 
@@ -1659,17 +1686,23 @@ async def spotify_titles(url):
     return titles
 
 
+async def spotify_recording(url):
+    _, identifier = spotify_reference(url)
+    try:
+        async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=10)) as session:
+            title, artist = await spotify_track_info(session, url, identifier)
+    except (aiohttp.ClientError, TimeoutError, ValueError):
+        raise MediaError("Spotify сейчас не отдаёт данные трека.") from None
+    if not title:
+        raise MediaError("Spotify не выдал название трека.")
+    return RecognizedTrack(title, artist, f"https://open.spotify.com/track/{identifier}")
+
+
 async def spotify_tracks(url, directory):
-    kind, identifier = spotify_reference(url)
+    kind, _ = spotify_reference(url)
     if kind == "track":
-        try:
-            async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=10)) as session:
-                title, artist = await spotify_track_info(session, url, identifier)
-        except (aiohttp.ClientError, TimeoutError, ValueError):
-            raise MediaError("Spotify сейчас не отдаёт данные трека.") from None
-        if not title:
-            raise MediaError("Spotify не выдал название трека.")
-        file, _ = await resolve_recording(title, artist, directory)
+        track = await spotify_recording(url)
+        file, _ = await fetch_recognized_track(track, directory)
         return [file]
 
     titles = await spotify_titles(url)

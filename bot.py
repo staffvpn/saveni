@@ -32,7 +32,7 @@ from media import (
     extract_audio, RecognizedTrack, RecordingUnavailable, audio_cover, GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
     best_matches, match_score, collection_items, collection_track, is_collection, find_link, identify,
     inspect, inspect_gallery, inspect_telegram, identify_post, fetch_music_link, fit_playlist, has_extra_edition,
-    fetch_recognized_track, fetch_song, search_song_updates, SEARCH_SOURCES,
+    fetch_recognized_track, fetch_song, search_song_updates, SEARCH_SOURCES, spotify_recording, spotify_reference,
 )
 
 router = Router()
@@ -612,6 +612,16 @@ async def save_recognized(bot, user_id, track, directory, *, clip=None):
     return track_id, "Добавлено в «Мой плейлист»." if added else "Этот трек уже в плейлисте."
 
 
+async def send_recording(message, track, directory):
+    key = recognition_key(track)
+    if cached_recording(track) and await send_cached(message, key, playlist_markup()):
+        return
+    path, actual_url = await fetch_recognized_track(track, directory)
+    sent = await send_file(message, path, track=track)
+    if sent and sent.audio and track_by_file(db, sent.audio.file_id):
+        remember_audio(sent.audio.file_id, key, actual_url)
+
+
 async def deliver_recognized_track(message, bot, user_id, track, *, to_playlist, original=None):
     async def job(directory):
         if track is None:
@@ -633,18 +643,12 @@ async def deliver_recognized_track(message, bot, user_id, track, *, to_playlist,
                     markup = recognition_buttons(message, user_id, track, original=original, track_id=track_id)
                     await message.reply(result, reply_markup=markup)
                     return
-                key = recognition_key(track)
-                if cached_recording(track) and await send_cached(message, key, playlist_markup()):
-                    return
-                path, actual_url = await fetch_recognized_track(track, directory)
+                await send_recording(message, track, directory)
         except (RecordingUnavailable, TimeoutError):
             if original:
                 await offer_original(message, user_id, original, track)
                 return False
             raise
-        sent = await send_file(message, path, track=track)
-        if sent and sent.audio and track_by_file(db, sent.audio.file_id):
-            remember_audio(sent.audio.file_id, key, actual_url)
 
     await perform(message, user_id, job, "recognition")
 
@@ -739,6 +743,12 @@ async def process_link(message, user_id, url, source, action):
             async with asyncio.timeout(140):
                 track = await identify_post(url, source, audd_token, directory)
             return await send_track_result(message, user_id, track, (source, url))
+        if action == "audio" and source == "spotify":
+            _, identifier = spotify_reference(url)
+            key = f"recognized:https://open.spotify.com/track/{identifier}"
+            if not await send_cached(message, key, playlist_markup()):
+                await send_recording(message, await spotify_recording(url), directory)
+            return
         if action == "audio" and source in MUSIC - {"spotify", "archive"}:
             path = await fetch_music_link(url, source, directory)
             await send_file(message, path)
