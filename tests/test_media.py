@@ -37,6 +37,25 @@ class MusicTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await media.identify(path, None, self.directory))
             shazam.assert_awaited_once()
 
+    async def test_adjusted_audio_when_original_speed_does_not_match(self):
+        path = await self.tone(10)
+        track = media.RecognizedTrack("Song", "Singer")
+        with patch.object(media, "identify_with_shazam", side_effect=[None, None, track]) as shazam:
+            self.assertEqual(await media.identify(path, None, self.directory), track)
+            self.assertEqual(shazam.await_count, 3)
+            self.assertTrue(shazam.await_args.args[0].exists())
+
+    async def test_ambiguous_upload_must_pass_audio_check(self):
+        path = await self.tone(15)
+        track = media.RecognizedTrack("Song (2022 Remaster)", "Singer", isrc="USABC1234567")
+        self.assertIn("singer song", media.recording_queries(track.title, track.artist))
+        candidates = [("wrong", "youtube", "Song", "Label 1"), ("right", "lmusic", "Song", "Label 2")]
+        other = media.RecognizedTrack("Song", "Other", isrc="USXYZ1234567")
+        with patch.object(media, "best_matches", return_value=candidates), \
+                patch.object(media, "fetch", return_value=([path], "")), \
+                patch.object(media, "identify_with_shazam", side_effect=[other, track]):
+            self.assertEqual(await media.fetch_recognized_track(track, self.directory), (path, "right"))
+
     async def test_tagged_instagram_music_when_video_unavailable(self):
         items = [(3, "image", {"audio_title": "Song", "audio_artist": ["Artist"]})]
         with patch.object(media, "fetch", return_value=([], "")), \

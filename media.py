@@ -56,6 +56,10 @@ class MediaError(Exception):
     pass
 
 
+class RecordingUnavailable(MediaError):
+    """All matching publications have been tried."""
+
+
 def source_for(url):
     try:
         parts = urlsplit(url)
@@ -1244,6 +1248,7 @@ class RecognizedTrack:
     title: str
     artist: str = ""
     url: str = ""
+    isrc: str = ""
 
     @property
     def name(self):
@@ -1253,13 +1258,23 @@ class RecognizedTrack:
 def recording_queries(title, artist):
     plain = " ".join(filter(None, (artist, title)))
     clean = re.split(r"\s+[(\[]?(?:feat(?:uring)?|ft)\.?\s", title, maxsplit=1, flags=re.I)[0]
+    clean = re.sub(r"\s*(?:[-–—]\s*|[(\[])(?:\d{4}\s+)?(?:remaster(?:ed)?|official (?:video|audio)|"
+                   r"original version|from\s+[\"“]).*$", "", clean, flags=re.I).strip() or title
     simple = " ".join(filter(None, (primary_artist(artist), clean)))
     return list(dict.fromkeys(q.casefold().strip() for q in (plain, simple, clean) if q.strip()))
 
 
 async def fetch_recognized_track(track, directory):
     """Keep the identified title/artist for matching even if the uploader is a label."""
-    return await resolve_recording(track.title, track.artist, directory)
+    return await resolve_recording(track.title, track.artist, directory, isrc=track.isrc)
+
+
+async def matches_isrc(path, isrc, folder):
+    """Verify an ambiguous upload by recognizing its audio independently."""
+    _, duration = await audio_info(path)
+    clip = await extract_audio(path, folder / "check.mp3", seconds=12, start=max(0, duration / 2 - 6))
+    result = await identify_with_shazam(clip)
+    return bool(result and result.isrc and result.isrc.casefold() == isrc.casefold())
 
 
 async def fetch_song(selected, directory, alternatives=()):
@@ -1289,24 +1304,28 @@ async def checked_mp3(files, expected=None, *, reference=None):
     raise MediaError("Источник выдал фрагмент или повреждённый файл.")
 
 
-async def resolve_recording(title, artist, directory, initial=(), *, selected_url=None):
+async def resolve_recording(title, artist, directory, initial=(), *, selected_url=None, isrc=""):
     attempted = set()
     providers = set()
     limit = 6
     key = recording_key(title, artist)
     reference = SONG_DURATIONS.get(selected_url)
+    uncertain = {}
+    title_words = song_words(re.split(r"[(\[]", title)[0])
 
-    async def try_candidates(candidates):
+    async def try_candidates(candidates, *, verify=False):
         nonlocal reference
         matches = []
         for url, source, name, performer in candidates:
-            if url == selected_url:
+            if verify or url == selected_url:
                 matches.append((0, url, source))
             elif same_song(title, artist, name, performer):
                 exact = key in (recording_key(name, performer), recording_key(name, ""))
                 matches.append((1 if exact else 2, url, source))
                 if exact and artist and source in {"soundcloud", "yandex", "vk_music"} and not reference:
                     reference = SONG_DURATIONS.get(url)
+            elif isrc and title_words and title_words <= search_words(name):
+                uncertain.setdefault(url, (url, source, name, performer))
         # Prefer an exact match, then another catalog before retrying a failing provider.
         while matches and len(attempted) < limit:
             entry = min(matches, key=lambda m: (m[0] != 0, m[2] in providers, m[0]))
@@ -1321,7 +1340,10 @@ async def resolve_recording(title, artist, directory, initial=(), *, selected_ur
             try:
                 async with asyncio.timeout(35):
                     files, _ = await fetch(url, source, folder, "audio")
-                    return await checked_mp3(files, SONG_DURATIONS.get(url), reference=reference), url
+                    path = await checked_mp3(files, SONG_DURATIONS.get(url), reference=reference)
+                    if verify and not await matches_isrc(path, isrc, folder):
+                        continue
+                    return path, url
             except (MediaError, TimeoutError, aiohttp.ClientError, YandexMusicError, ValueError) as error:
                 logging.warning("Song download failed (%s): %s", source, type(error).__name__)
         return None
@@ -1337,7 +1359,9 @@ async def resolve_recording(title, artist, directory, initial=(), *, selected_ur
             continue
         if result := await try_candidates(candidates):
             return result
-    raise MediaError("Полную запись пока не удалось получить. Попробуйте другую ссылку или перешлите MP3.")
+    if uncertain and (result := await try_candidates(list(uncertain.values())[:3], verify=True)):
+        return result
+    raise RecordingUnavailable("Полную запись пока не удалось получить. Попробуйте другую ссылку или перешлите MP3.")
 
 
 async def fetch_music_link(url, source, directory):
@@ -1636,8 +1660,11 @@ async def identify(sample, token, directory):
         if offset - offsets[-1] >= 5:
             offsets.append(offset)
     completed = False
+    shazam_available = True
+    middle = directory / "middle.mp3"
     for start in offsets:
-        clip = await extract_audio(sample, directory / "recognition.mp3", seconds=12, start=start)
+        target = middle if start == offsets[len(offsets) // 2] else directory / "recognition.mp3"
+        clip = await extract_audio(sample, target, seconds=12, start=start)
         if token:
             try:
                 if track := await identify_with_audd(clip, token):
@@ -1651,10 +1678,22 @@ async def identify(sample, token, directory):
                 return track
             completed = True
         except MediaError:
+            shazam_available = False
             if not token:
                 break
     if not completed:
         raise MediaError("Сервис распознавания временно недоступен. Попробуйте позже.")
+    # Reels are often sped up or slowed down with a matching pitch change.
+    if duration >= 6 and shazam_available:
+        for rate in (40572, 47628):
+            adjusted = directory / "adjusted.mp3"
+            try:
+                await run("ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(middle),
+                          "-af", f"aresample=44100,asetrate={rate},aresample=44100", str(adjusted), timeout=8)
+                if track := await identify_with_shazam(adjusted):
+                    return track
+            except (MediaError, TimeoutError):
+                break
     return None
 
 
@@ -1684,4 +1723,5 @@ async def identify_with_shazam(clip):
     track = result.get("track") if isinstance(result, dict) else None
     if not isinstance(track, dict) or not track.get("title"):
         return None
-    return RecognizedTrack(track["title"], track.get("subtitle") or "", track.get("url") or "")
+    return RecognizedTrack(track["title"], track.get("subtitle") or "", track.get("url") or "",
+                           str(track.get("isrc") or ""))

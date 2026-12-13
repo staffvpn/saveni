@@ -80,13 +80,21 @@ class PlaylistTest(unittest.IsolatedAsyncioTestCase):
             await bot.incoming(self.message, self.telegram)
             offer = self.message.reply.await_args
             await self.press("Что за трек?", offer)
-            self.assertIn("Добавлено", self.message.edit_text.await_args.args[0])
-            buttons = self.message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard[0]
+            choices = self.message.reply.await_args
+            self.assertIn(self.track.name, choices.args[0])
+            self.assertEqual([b.text for b in choices.kwargs["reply_markup"].inline_keyboard[0]],
+                             ["Скачать MP3", "В плейлист"])
+            self.assertEqual(await self.playlist(), [])
+            fetch.assert_not_awaited()
+            self.telegram.send_audio.assert_not_awaited()
+            await self.press("В плейлист", choices)
+            self.assertIn("Добавлено", self.message.reply.await_args.args[0])
+            buttons = self.message.reply.await_args.kwargs["reply_markup"].inline_keyboard[0]
             self.assertEqual(buttons[1].web_app.url, "https://player.example/?track=1")
             self.assertEqual(identify.await_args.args[0], "https://www.instagram.com/reel/CDUMkliABpa/")
-            await self.press("Что за трек?", offer)
-            self.assertIn("уже в плейлисте", self.message.edit_text.await_args.args[0])
-            await self.press("Скачать MP3", self.message.edit_text.await_args)
+            await self.press("В плейлист", choices)
+            self.assertIn("уже в плейлисте", self.message.reply.await_args.args[0])
+            await self.press("Скачать MP3", choices)
             fetch.assert_awaited_once()
             self.telegram.send_audio.assert_awaited_once()
             self.message.reply_audio.assert_awaited_once()
@@ -110,18 +118,37 @@ class PlaylistTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 401)
 
     async def test_recognized_but_unavailable(self):
-        with patch.object(bot, "fetch_recognized_track", side_effect=media.MediaError("Нет полной записи")):
-            saved = await bot.send_track_result(self.message, 77, self.track, self.directory, auto_save=True)
-        self.assertFalse(saved)
-        status = self.message.edit_text.await_args
+        await bot.send_track_result(self.message, 77, self.track, ("instagram", "url"))
+        with patch.object(bot, "fetch_recognized_track", side_effect=media.RecordingUnavailable()):
+            await self.press("В плейлист", self.message.reply.await_args)
+        status = self.message.reply.await_args
         self.assertIn(self.track.name, status.args[0])
-        self.assertIn("В плейлист", [b.text for row in status.kwargs["reply_markup"].inline_keyboard for b in row])
-        self.assertEqual(await self.playlist(), [])
-
-    async def test_manual_recognition_does_not_auto_save(self):
-        await bot.send_track_result(self.message, 77, self.track, self.directory)
+        self.assertIn("только звук", status.args[0])
         self.assertEqual(await self.playlist(), [])
         self.telegram.send_audio.assert_not_awaited()
+
+    async def test_clip_requires_separate_choice_and_is_not_shared(self):
+        await bot.send_track_result(self.message, 77, None, ("upload", "file-id"))
+        self.assertEqual(await self.playlist(), [])
+        with patch.object(bot, "original_audio", return_value=self.file), patch.object(bot, "audio_cover", return_value=None):
+            await self.press("В плейлист", self.message.reply.await_args)
+        self.assertEqual(len(await self.playlist()), 1)
+        self.assertIsNone(webapp.track_by_file(self.db, "file"))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM audio_cache").fetchone()[0], 0)
+
+    async def test_download_only_then_explicit_save(self):
+        await bot.send_track_result(self.message, 77, self.track, ("instagram", "url"))
+        choices = self.message.reply.await_args
+        self.message.reply_audio.return_value = SimpleNamespace(audio=self.audio)
+        with patch.object(bot, "fetch_recognized_track", return_value=(self.file, "url")) as fetch, \
+                patch.object(bot, "audio_cover", return_value=None):
+            await self.press("Скачать MP3", choices)
+            self.message.reply_audio.assert_awaited_once()
+            self.assertEqual(await self.playlist(), [])
+            await self.press("В плейлист", choices)
+            fetch.assert_awaited_once()
+        self.telegram.send_audio.assert_not_awaited()
+        self.assertEqual(len(await self.playlist()), 1)
 
     async def test_repeated_search_works_during_catalog_outage(self):
         webapp.save_track(self.db, self.audio)
