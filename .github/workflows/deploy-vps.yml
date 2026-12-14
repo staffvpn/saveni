@@ -336,7 +336,7 @@ jobs:
           if ! git diff --quiet "$previous" "$1" -- requirements.txt; then
             .venv/bin/pip install -q -r requirements.txt
           fi
-          runuser -u saveni -- .venv/bin/python -B -m unittest discover
+          runuser -u saveni -- .venv/bin/python -B -m unittest discover </dev/null
           started=$(date --iso-8601=seconds)
           restart=true
           systemctl restart saveni
@@ -355,7 +355,7 @@ jobs:
           fi
           systemd-run --quiet --wait --pipe --collect -p User=saveni -p Group=saveni \
             -p EnvironmentFile=/etc/saveni/bot.env -p WorkingDirectory=/opt/saveni \
-            /opt/saveni/.venv/bin/python -B -u -m deploy.check_runtime
+            /opt/saveni/.venv/bin/python -B -u -m deploy.check_runtime </dev/null
           trap - EXIT
           echo "Activated revision: $(git rev-parse HEAD)"
           if [[ "$2" != none ]]; then

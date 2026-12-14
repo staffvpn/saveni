@@ -55,7 +55,7 @@ class ReelTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(allow_redirects)
                 self.assertEqual(items, [(self.video, ".mp4")])
                 target = directory / "01.mp4"
-                await media.run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=128x128:d=1",
+                await media.run("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=128x128:d=1",
                                 "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "libx264", "-c:a", "aac", str(target))
                 return [target]
 
@@ -72,9 +72,9 @@ class ReelTest(unittest.IsolatedAsyncioTestCase):
     async def test_expired_combined_url_and_separate_audio(self):
         folder = self.directory
         video, sound = folder / "video.mp4", folder / "audio.m4a"
-        await media.run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=96x96:d=1",
+        await media.run("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=96x96:d=1",
                         "-c:v", "libx264", str(video))
-        await media.run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", str(sound))
+        await media.run("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", str(sound))
         async def download(items, directory, *, allow_redirects):
             link, ext = items[0]
             self.assertFalse(allow_redirects)
