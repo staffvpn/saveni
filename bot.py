@@ -33,7 +33,8 @@ from media import (
     extract_audio, RecognizedTrack, RecordingUnavailable, RecognitionUnavailable, audio_cover,
     GALLERIES, MAX_UPLOAD, MUSIC, PICTURES, MediaError, fetch,
     alternate_query, best_matches, match_score, collection_items, collection_track, is_collection, find_link, identify,
-    inspect, inspect_gallery, inspect_telegram, identify_post, fetch_music_link, fit_playlist, has_extra_edition,
+    inspect, inspect_gallery, inspect_telegram, instagram_permalink, identify_post, fetch_music_link,
+    fit_playlist, has_extra_edition,
     fetch_recognized_track, fetch_song, search_song_updates, SEARCH_SOURCES, spotify_recording, spotify_reference,
 )
 
@@ -761,11 +762,29 @@ async def stop_collection(query):
     await query.answer("Останавливаю после текущего трека.")
 
 
-async def process_link(message, user_id, url, source, action):
-    if action == "audio" and is_collection(url, source):
-        await deliver_collection(message, user_id, url, source)
+async def offer_video_retry(message, user_id, url):
+    code = register_offer(message, user_id, {"refresh_video": (url, "instagram", "refresh_video")})
+    await message.reply("Instagram не отдал видео. Могу заново открыть ролик и обновить ссылку.",
+                        reply_markup=keyboard([[InlineKeyboardButton(
+                            text="Повторить загрузку", callback_data=f"media:{code}:refresh_video"
+                        )]]))
+
+
+async def process_link(message, user_id, link, source, operation):
+    if operation == "audio" and is_collection(link, source):
+        await deliver_collection(message, user_id, link, source)
         return
+
     async def job(directory):
+        url, action = link, operation
+        if source == "instagram":
+            url = await instagram_permalink(link)
+            if action == "refresh_video":
+                action = "video"
+                try:
+                    await inspect_gallery(url)
+                except (MediaError, TimeoutError):
+                    pass
         if action == "recognize":
             try:
                 async with asyncio.timeout(140):
@@ -784,8 +803,16 @@ async def process_link(message, user_id, url, source, action):
             path = await fetch_music_link(url, source, directory)
             await send_file(message, path)
             return
-        files, description = await fetch(url, source, directory, action)
+        try:
+            files, description = await fetch(url, source, directory, action)
+        except (MediaError, TimeoutError):
+            if source != "instagram" or action != "video":
+                raise
+            files, description = [], ""
         if not files and not description:
+            if source == "instagram" and action == "video":
+                await offer_video_retry(message, user_id, url)
+                return False
             if action == "audio":
                 raise MediaError("Не удалось скачать MP3 для этой записи. Попробуйте другую версию.")
             if action.isdecimal() or action == "all":
@@ -828,6 +855,9 @@ async def add_bot_to_group(message, bot):
 async def start(message, bot):
     admin_input.pop(message.from_user.id, None)
     if await authorize(message, bot, message.from_user.id):
+        if reel := reel_start_link(message.text or ""):
+            await offer_link(message, message.from_user.id, reel, "instagram")
+            return
         await message.answer(
             "Пришлите ссылку — я скачаю:\n\n"
             "YouTube — видео в нужном качестве, MP3, описание и обложка\n"
@@ -1002,13 +1032,36 @@ async def receive_admin_input(message, bot):
         admin_input.setdefault(user_id, (action, channel_id))
 
 
-def restore_recognition(query, bot):
-    """Private recognition results sent by this bot can survive a restart."""
+def own_private_menu(query, bot):
+    """Only restore a button still attached to our message in the requester's private chat."""
     message = query.message
     if (not message or not getattr(message, "text", None) or message.chat.type != ChatType.PRIVATE
             or message.chat.id != query.from_user.id or not message.from_user or message.from_user.id != bot.id
             or not message.reply_markup or not any(button.callback_data == query.data
                 for row in message.reply_markup.inline_keyboard for button in row)):
+        return None
+    return message
+
+
+def reel_start_link(text):
+    if match := re.fullmatch(r"/start(?:@\w+)?\s+reel_([A-Za-z0-9_-]{5,32})", text):
+        return f"https://www.instagram.com/reel/{match[1]}/"
+    return None
+
+
+def restore_instagram(query, bot):
+    message = own_private_menu(query, bot)
+    original = getattr(message, "reply_to_message", None)
+    if not original or not original.from_user or original.from_user.id != query.from_user.id:
+        return None
+    text = original.text or original.caption or ""
+    found = find_link(text)
+    return found[0] if found and found[1] == "instagram" else reel_start_link(text)
+
+
+def restore_recognition(query, bot):
+    message = own_private_menu(query, bot)
+    if not message:
         return None
     lines = message.text.splitlines()
     artist, sep, title = lines[0].partition(" — ")
@@ -1024,6 +1077,11 @@ async def choose(query, bot):
     _, code, action = query.data.split(":", maxsplit=2)
     offer = offers.get(code)
     if not offer or offer[0] < time.monotonic() or not query.message:
+        if action in {"video", "audio", "all", "text", "photos", "recognize"} and (url := restore_instagram(query, bot)):
+            await query.answer()
+            if await authorize(query.message, bot, query.from_user.id):
+                await process_link(query.message, query.from_user.id, url, "instagram", action)
+            return
         if action in {"recognized_mp3", "recognized_save"} and (track := restore_recognition(query, bot)):
             await query.answer()
             if await authorize(query.message, bot, query.from_user.id):
@@ -1124,7 +1182,12 @@ async def incoming(message, bot):
     if not private:
         await process_link(message, user_id, url, source, group_action(source))
         return
+    await offer_link(message, user_id, url, source)
+
+
+async def offer_link(message, user_id, link, source):
     async def show_offer(directory):
+        url = await instagram_permalink(link) if source == "instagram" else link
         if source in GALLERIES or source == "telegram":
             if source == "telegram":
                 prompt, available = await inspect_telegram(url)

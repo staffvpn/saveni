@@ -297,7 +297,12 @@ jobs:
             exit 0
           fi
           if [[ "$PHASE" == update ]]; then
-            "${ssh_cmd[@]}" bash -s -- "$GITHUB_SHA" <<'REMOTE'
+            share=none
+            if [[ -f "$dir/check-instagram" ]]; then
+              share=$(cat "$dir/check-instagram")
+              [[ "$share" =~ ^[A-Za-z0-9_-]{3,64}$ ]]
+            fi
+            "${ssh_cmd[@]}" bash -s -- "$GITHUB_SHA" "$share" <<'REMOTE'
           set -euo pipefail
           cd /opt/saveni
           exec 9>/run/lock/saveni-update.lock
@@ -353,6 +358,9 @@ jobs:
             /opt/saveni/.venv/bin/python -B -u -m deploy.check_runtime
           trap - EXIT
           echo "Activated revision: $(git rev-parse HEAD)"
+          if [[ "$2" != none ]]; then
+            printf '%s' "$2" | runuser -u saveni -- .venv/bin/python -B -u -m deploy.check_instagram
+          fi
           runuser -u saveni -- .venv/bin/python -u - <<'CHECK'
           import asyncio
           import subprocess

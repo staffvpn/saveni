@@ -96,7 +96,7 @@ class MusicTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await media.identify_post(url, "instagram", None, self.directory), track)
             download.assert_awaited_once_with([(cdn, ".m4a")], self.directory, allow_redirects=False)
             recognize.assert_awaited_once()
-        media.REEL_HINTS[url] = (0, cdn, track)
+        media.REEL_HINTS[url].expires = 0
         self.assertEqual(media.reel_hint(url), (None, None))
 
     async def test_reel_stream_requires_direct_cdn(self):

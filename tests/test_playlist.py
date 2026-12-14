@@ -268,3 +268,47 @@ class PlaylistTest(unittest.IsolatedAsyncioTestCase):
             await self.server.cached("a", "abc")
         self.assertEqual(list(self.server.cache.iterdir()), [])
         self.assertEqual(len(self.server.locks), 0)
+
+    async def test_restore_instagram_button_and_validate_sender_after_restart(self):
+        self.message.text = "https://www.instagram.com/share/Example"
+        canonical = "https://www.instagram.com/reel/ReelID/"
+        with patch.object(bot, "instagram_permalink", return_value=canonical), \
+                patch.object(bot, "inspect_gallery", return_value=("Reel", {"video"})):
+            await bot.incoming(self.message, self.telegram)
+        offer = self.message.reply.await_args
+        self.message.reply_markup = offer.kwargs["reply_markup"]
+        self.message.reply_to_message = SimpleNamespace(text=self.message.text, from_user=self.message.from_user)
+        self.message.text = offer.args[0]
+        self.telegram.id = 123
+        self.message.from_user = SimpleNamespace(id=123)
+        bot.offers.clear()
+        q = SimpleNamespace(message=self.message, data=self.message.reply_markup.inline_keyboard[0][0].callback_data,
+                            from_user=SimpleNamespace(id=77), answer=AsyncMock())
+        with patch.object(bot, "instagram_permalink", return_value=canonical), \
+                patch.object(bot, "fetch", return_value=([self.file], "")) as fetch, patch.object(bot, "send_files") as send:
+            await bot.choose(q, self.telegram)
+            fetch.assert_awaited_once()
+            self.assertEqual(fetch.await_args.args[0], canonical)
+            self.assertEqual(fetch.await_args.args[3], "video")
+            send.assert_awaited_once()
+            self.message.reply_to_message.from_user = SimpleNamespace(id=99)
+            await bot.choose(q, self.telegram)
+            fetch.assert_awaited_once()
+            self.assertTrue(q.answer.await_args.kwargs["show_alert"])
+        self.assertEqual(await self.playlist(), [])
+
+    async def test_reel_start_only_opens_menu_and_failed_video_can_be_retried(self):
+        self.message.text = "/start reel_ReelID"
+        with patch.object(bot, "inspect_gallery", return_value=("Reel", {"video", "audio"})) as lookup, \
+                patch.object(bot, "fetch", side_effect=[([], ""), ([self.file], "")]) as fetch, \
+                patch.object(bot, "send_files") as send:
+            await bot.start(self.message, self.telegram)
+            lookup.assert_awaited_once_with("https://www.instagram.com/reel/ReelID/")
+            fetch.assert_not_awaited()
+            await self.press("Видео", self.message.reply.await_args)
+            send.assert_not_awaited()
+            await self.press("Повторить загрузку", self.message.reply.await_args)
+            send.assert_awaited_once()
+            self.assertEqual(fetch.await_count, 2)
+            self.assertEqual(lookup.await_count, 2)
+        self.assertEqual(await self.playlist(), [])

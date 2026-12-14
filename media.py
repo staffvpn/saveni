@@ -12,7 +12,7 @@ import unicodedata
 from dataclasses import dataclass
 from html import unescape
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, urljoin, urlsplit
 from urllib.request import getproxies, proxy_bypass
 
 import aiohttp
@@ -94,10 +94,7 @@ def find_link(text):
             return f"https://t.me/{post[1]}/{post[2]}", source
         if source:
             if source == "instagram":
-                post = re.fullmatch(r"/(reels?|p|tv)/([A-Za-z0-9_-]+)/?", urlsplit(url).path)
-                if post:
-                    kind, shortcode = post.groups()
-                    url = f"https://www.instagram.com/{'reel' if kind == 'reels' else kind}/{shortcode}/"
+                url = instagram_post_url(urlsplit(url).path) or url
             if source == "vk" and (
                 re.search(r"(?:^|[/=?&])audio(?:-?\d|s(?:[/?&#]|$)|[?&#]|$)", url)
                 or "/music/" in urlsplit(url).path or "/playlist/" in urlsplit(url).path
@@ -183,41 +180,107 @@ async def gallery_info(url):
     return items, description
 
 
+INSTAGRAM_POST = re.compile(r"/(reels?|p|tv)/([A-Za-z0-9_-]+)/?")
+INSTAGRAM_SHARE = re.compile(r"/share/(?:reels?/|p/)?[A-Za-z0-9_-]{3,64}/?")
+
+
+def instagram_post_url(path):
+    if match := INSTAGRAM_POST.fullmatch(path):
+        kind, shortcode = match.groups()
+        return f"https://www.instagram.com/{'reel' if kind == 'reels' else kind}/{shortcode}/"
+    return None
+
+
+async def instagram_permalink(url):
+    """Resolve a share redirect once, keeping the post ID but no sharing parameters."""
+    if source_for(url) != "instagram" or not INSTAGRAM_SHARE.fullmatch(urlsplit(url).path):
+        return url
+    current = "https://www.instagram.com" + urlsplit(url).path
+    try:
+        async with asyncio.timeout(8), aiohttp.ClientSession(trust_env=True, headers=WEB_HEADERS) as session:
+            for _ in range(3):
+                async with session.get(current, allow_redirects=False) as response:
+                    if response.status not in {301, 302, 303, 307, 308}:
+                        break
+                    current = urljoin(current, response.headers.get("Location", ""))
+                target = urlsplit(current)
+                if (target.scheme != "https" or target.netloc not in
+                        {"instagram.com", "www.instagram.com", "m.instagram.com"}):
+                    break
+                if canonical := instagram_post_url(target.path):
+                    return canonical
+                if not INSTAGRAM_SHARE.fullmatch(target.path):
+                    break
+    except (TimeoutError, aiohttp.ClientError, ValueError):
+        pass
+    return url
+
+
+@dataclass
+class ReelMedia:
+    expires: float
+    audio: str | None = None
+    track: "RecognizedTrack | None" = None
+    videos: tuple = ()
+    caption: str = ""
+
+
 REEL_HINTS = {}
 
 
-def reel_hint(url):
+def reel_media(url):
     hint = REEL_HINTS.get(url)
-    if hint and hint[0] > time.monotonic():
-        return hint[1:]
+    if hint and hint.expires > time.monotonic():
+        return hint
     REEL_HINTS.pop(url, None)
-    return None, None
+    return None
 
 
-def remember_reel(url, audio_url, track):
-    if not audio_url and not track:
+def reel_hint(url):
+    hint = reel_media(url)
+    return (hint.audio, hint.track) if hint else (None, None)
+
+
+def remember_reel(url, audio_url, track, videos=(), caption=""):
+    if not (audio_url or track or videos):
         return
-    if len(REEL_HINTS) >= 256:
+    if url not in REEL_HINTS and len(REEL_HINTS) >= 256:
         REEL_HINTS.pop(next(iter(REEL_HINTS)))
-    REEL_HINTS[url] = (time.monotonic() + 1800, audio_url, track)
+    REEL_HINTS[url] = ReelMedia(time.monotonic() + 1800, audio_url, track, videos, caption[:14000])
+
+
+def instagram_cdn(url):
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return (parsed.scheme == "https" and (parsed.hostname or "").endswith((".cdninstagram.com", ".fbcdn.net"))
+                and parsed.username is None and parsed.port is None)
+    except ValueError:
+        return False
 
 
 def reel_audio_url(formats):
-    """Only use direct audio streams on Instagram's own CDN, never arbitrary post links."""
     for fmt in formats:
-        if not isinstance(fmt, dict) or fmt.get("ext") != "m4a" or fmt.get("vcodec") != "none":
-            continue
-        url = fmt.get("url")
-        if not isinstance(url, str) or fmt.get("has_drm") or fmt.get("acodec") == "none":
-            continue
-        try:
-            parsed = urlsplit(url)
-            if (parsed.scheme == "https" and (parsed.hostname or "").endswith((".cdninstagram.com", ".fbcdn.net"))
-                    and parsed.username is None and parsed.port is None):
-                return url
-        except ValueError:
-            continue
+        if (isinstance(fmt, dict) and fmt.get("ext") == "m4a" and fmt.get("vcodec") == "none"
+                and not fmt.get("has_drm") and fmt.get("acodec") != "none" and instagram_cdn(fmt.get("url"))):
+            return fmt["url"]
     return None
+
+
+def reel_video_urls(formats):
+    """Prefer a ready-to-send MP4. DASH often supplies its audio separately."""
+    combined, separate = [], []
+    for fmt in formats:
+        if (not isinstance(fmt, dict) or fmt.get("ext") != "mp4" or fmt.get("vcodec") == "none"
+                or fmt.get("has_drm") or not instagram_cdn(fmt.get("url"))):
+            continue
+        if fmt.get("acodec") == "none":
+            separate.append(fmt["url"])
+        else:
+            combined.append(fmt["url"])
+    # yt-dlp returns formats in ascending quality. Keep an alternative for expiring URLs.
+    return tuple(dict.fromkeys([*reversed(combined), *reversed(separate)]))[:3]
 
 
 async def inspect_gallery(url):
@@ -237,9 +300,16 @@ async def inspect_gallery(url):
     audio = any(ext in AUDIO for ext in extensions)
     previous_audio, previous_track = reel_hint(url) if instagram else (None, None)
     tagged = (previous_track or instagram_track(items)) if instagram else None
-    audio_url = None
+    audio_url, video_urls = None, ()
     if photos or videos or audio:
         details = items[0][2]
+        if instagram and videos == 1 and not photos:
+            for (_, link, _), ext in zip(items, extensions):
+                if instagram_cdn(link):
+                    if ext == ".mp4":
+                        video_urls = (link,)
+                    elif ext == ".m4a":
+                        audio_url = link
         audio = audio or bool(videos)
     else:
         try:
@@ -253,8 +323,9 @@ async def inspect_gallery(url):
             if not isinstance(entry, dict):
                 continue
             formats = entry.get("formats") or [entry]
-            if instagram and not audio_url:
+            if instagram and len(entries) == 1:
                 audio_url = reel_audio_url(formats)
+                video_urls = reel_video_urls(formats)
             has_video = any(isinstance(fmt, dict) and (
                 fmt.get("vcodec") not in {None, "none"} or
                 (fmt.get("ext") in {"mp4", "webm", "mov", "m4v"} and fmt.get("vcodec") != "none")
@@ -266,8 +337,8 @@ async def inspect_gallery(url):
             ) for fmt in formats)
         description = description or details.get("description") or ""
     if instagram:
-        if audio_url or (tagged and not previous_track):
-            remember_reel(url, audio_url or previous_audio, tagged)
+        if audio_url or video_urls or (tagged and not previous_track):
+            remember_reel(url, audio_url or previous_audio, tagged, video_urls, description)
         audio = audio or bool(previous_audio)
         if not (photos or videos or audio or description or tagged) and "/reel/" in urlsplit(url).path:
             return "Instagram Reel · Проверю звук по ссылке.", {"recognize", "audio", "video"}
@@ -580,6 +651,72 @@ async def download_yandex(url, directory, token):
     return files
 
 
+async def video_info(path):
+    raw = await run("ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+                    "-show_entries", "stream=codec_type,codec_name,width,height:format=duration",
+                    "-of", "json", str(path), timeout=8, allow_failure=True)
+    try:
+        info = json.loads(raw)
+        video = next(s for s in info["streams"] if s["codec_type"] == "video" and s.get("width") and s.get("height"))
+        audio = next((s["codec_name"] for s in info["streams"] if s["codec_type"] == "audio"), None)
+        seconds = float(info["format"]["duration"])
+        if 0 < seconds < math.inf:
+            return video["codec_name"], audio, seconds
+    except (ValueError, KeyError, TypeError, StopIteration):
+        pass
+    raise MediaError("Instagram вернул файл без видеодорожки.")
+
+
+async def download_reel(hint, directory, action):
+    """Use the URLs already resolved for the menu, without re-querying the share page."""
+    for link in hint.videos:
+        try:
+            async with asyncio.timeout(40):
+                with tempfile.TemporaryDirectory(dir=directory) as work:
+                    folder = Path(work)
+                    files = await download_urls([(link, ".mp4")], folder, allow_redirects=False)
+                    if not files:
+                        continue
+                    video = files[0]
+                    codec, audio, duration = await video_info(video)
+                    if action in {"audio", "recognize"}:
+                        if not audio:
+                            continue
+                        if action == "audio":
+                            video = await extract_audio(video, folder / "sound.mp3")
+                        return [video.replace(directory / ("reel" + video.suffix))], ""
+                    extra = []
+                    if not audio and hint.audio:
+                        sounds = await download_urls([(hint.audio, ".m4a")], folder, allow_redirects=False)
+                        if not sounds:
+                            continue
+                        _, length = await audio_info(sounds[0])
+                        if abs(length - duration) > 2:
+                            continue
+                        extra = ["-i", str(sounds[0])]
+                    if codec != "h264" or extra or audio not in (None, "aac"):
+                        target = folder / "telegram.mp4"
+                        encode = ["-c:v", "copy"] if codec == "h264" else [
+                            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-threads", "2"]
+                        await run("ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(video), *extra,
+                                  "-map", "0:v:0", "-map", "1:a:0" if extra else "0:a:0?", *encode,
+                                  "-c:a", "aac", "-movflags", "+faststart", str(target), timeout=32)
+                        video = target
+                        _, audio, _ = await video_info(video)
+                    if video.stat().st_size > MAX_UPLOAD or (hint.audio and not audio):
+                        continue
+                    result = [video.replace(directory / "reel.mp4")]
+                    if action == "all" and audio:
+                        try:
+                            result.append(await extract_audio(result[0], directory / "sound.mp3"))
+                        except (MediaError, TimeoutError):
+                            pass
+                    return result, hint.caption if action in {"all", "media"} else ""
+        except (MediaError, TimeoutError, OSError):
+            continue
+    return None
+
+
 async def fetch(url, source, directory, action):
     if source == "youtube" and action == "text":
         metadata = await ytdlp_metadata(url, single_video=True)
@@ -606,6 +743,18 @@ async def fetch(url, source, directory, action):
     if source == "telegram":
         return await fetch_telegram(url, directory, action)
     if source in GALLERIES:
+        hint = None
+        if source == "instagram":
+            url = await instagram_permalink(url)
+            hint = reel_media(url)
+            if not hint and "/reel/" in urlsplit(url).path:
+                try:
+                    await inspect_gallery(url)
+                    hint = reel_media(url)
+                except (MediaError, TimeoutError):
+                    pass
+            if action == "text" and hint and hint.caption:
+                return [], hint.caption
         if source == "instagram" and action in {"recognize", "audio"}:
             audio_url, _ = reel_hint(url)
             if audio_url:
@@ -621,6 +770,9 @@ async def fetch(url, source, directory, action):
                     pass
                 (directory / "01.m4a").unlink(missing_ok=True)
                 (directory / "sound.mp3").unlink(missing_ok=True)
+        if hint and hint.videos and action in {"video", "audio", "recognize", "all", "media"}:
+            if direct := await download_reel(hint, directory, action):
+                return direct
         items, description = await gallery_info(url) if action in {"text", "all", "media"} else ([], "")
         if not description and (action == "text" or action in {"all", "media"} and source == "instagram"):
             description = (await ytdlp_metadata(url)).get("description") or ""
@@ -1828,7 +1980,10 @@ async def identify_post(url, source, token, directory):
             async with asyncio.timeout(65):
                 if track := await identify(sample, token, directory):
                     if source == "instagram":
-                        remember_reel(url, audio_url, track)
+                        if hint := reel_media(url):
+                            hint.track = track
+                        else:
+                            remember_reel(url, audio_url, track)
                     return track
         except (MediaError, TimeoutError) as exc:
             error = exc
